@@ -433,6 +433,9 @@ static Sched *sched_self(void) {
 static void hub_drain(void);                    // after the pipe said there is news
 
 // --- the built-ins
+// flush(): what was echoed reaches stdout now (a long-running worker's log is not kept in the buffer).
+void pn_flush(void) { fflush(stdout); }
+
 void pn_sleep(int64_t ms) {
     if (!cur_task) { struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000}; if (ms > 0) nanosleep(&ts, NULL); return; }
     if (cancelled_now()) return;

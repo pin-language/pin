@@ -1005,6 +1005,14 @@ f("read_line", CL, "read_line(): string throws",
    "is never stuck with its answer in a buffer.",
    "Waiting does not hold the thread: other tasks keep running."], run=False,
   php="Instead of `fgets(STDIN)`.")
+f("flush", CL, "flush(): void", "Send what was echoed so far to standard output now.",
+  r'''echo "working...";
+flush();
+echo " done\n";''',
+  ["Output is buffered when it does not go to a terminal (a log file, a pipe), so a long-running program — a queue "
+   "worker, a scheduler — should flush after each line it logs, or the lines appear late and are lost if it is killed.",
+   "`serve()` and `read_line()` flush by themselves."],
+  php="Like `flush()` (Pin has no output buffering functions such as `ob_start()`).")
 f("run", CL, "run(string $program, list<string> $args, int $ms): string throws",
   "Run a program and return what it printed. There is no shell: each argument reaches the program as it is.",
   r'''echo try run("echo", ["hello", "world; rm -rf /"], 2000);

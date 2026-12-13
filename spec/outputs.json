@@ -176,6 +176,7 @@
  "hub_next": "error 504\n",
  "hub_last_id": "b has id 2\n",
  "request_deadline": "inside serve() only\n",
+ "flush": "working... done\n",
  "run": "hello world; rm -rf /\nexit code 3\n",
  "env": "not set\n",
  "filter_var": "ann@example.com bad\n43\n",
