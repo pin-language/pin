@@ -51,6 +51,16 @@ semver, Linux arm64 SHA path untested (no runner). Owner decisions: release 0.9.
 tack.md Q1–Q4, closures: owner took Q1–Q3 as proposed; all four steps built (1–2 on 2026-11-09, 3–4 `use (&$x)` + escaping closures on 2026-11-10; fn values are now one pointer to a block, see closures.md "As built").
 
 
+**2026-12-13 — new direction (owner, option A): Tack gets a Laravel-shaped surface** (Laravel for Rust beta
+came out 1 Dec 2026; Pin's pitch: Laravel's conventions without learning a new language). Built on branches
+`feat/laravel-style` in pin, tack and docs: `tack new --laravel [--pg]`, `routes/api.pn` with `Route::` lines
+(read by tack, not compiled), controllers / requests / middleware / models under `app/`, `tack make:*`,
+`tack::Validator` (Laravel rule strings, 422 `{"message","errors"}`), per-method guards. Pin change: a module
+named like its exported class gives the class by its plain name (`import app/Models/Post;` → `Post`,
+`Post::find()`), in `resolve_type`. Tests: tack 67/67 incl. PostgreSQL; pin run_tests green. Design and what
+is not done: docs `design/tack.md` "Laravel style (L1)". Open: list<?string> for SQL values (models write NULL
+with CASE today), relationships, pagination, a build-checked query builder, a benchmark vs Laravel for Rust.
+
 **Tack M1–M6 are built** (2026-10-26 / 2026-11-08): github.com/pin-language/tack, branch `next` (its default:
 the first push; the repository is **private**), local clone ../pin-tack. M1 file routing, M2 OpenAPI 3.1 from
 the route types, M3 guards (deny by default) + API keys + sessions, M4 stream routes (SSE) + `deadline()`,

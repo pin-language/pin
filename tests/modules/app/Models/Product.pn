@@ -1,0 +1,11 @@
+// A module named like its class (app/Models/Product.pn holds class Product): after `import Models/Product;`
+// the class is just Product, and the module's functions are Product::find() — like PHP's `use App\Models\Product;`.
+export class Product {
+    public function __construct(public int $id, public string $name) {}
+    public function label(): string { return "#{$this->id} {$this->name}"; }
+}
+
+export function find(int $id): ?Product {
+    if ($id == 1) { return new Product(1, "tea"); }
+    return null;
+}

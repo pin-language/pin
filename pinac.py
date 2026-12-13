@@ -6850,6 +6850,14 @@ def resolve_type(t, mid, imports, line, file=None):
         return key
     if t == "Error":                            # the built-in error type has the same name in every module
         return "Error"
+    if t in imports:                            # import app/Models/Product; -> Product is that file's class Product
+        target, tfile = imports[t]
+        key = f"{target}::{t}" if target else t
+        if key in CLASSES:
+            if not CLASSES[key].exported:
+                raise CompileError(f"class {t} is not exported. Write `export class {t}` in "
+                                   f"{os.path.basename(tfile)} to use it in other files", line, file)
+            return key
     near = {"integer": "int", "boolean": "bool", "double": "float", "str": "string", "array": "list<int>"}
     raise CompileError(f"unknown type '{t}'" + (f" (did you mean {near[t]}?)" if t in near else
                        " (types: int, float, bool, string, list<T>, map<K,V>, db, rows, or a class name)"), line, file)

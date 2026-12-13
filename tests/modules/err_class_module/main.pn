@@ -1,0 +1,3 @@
+import Models/Thing;
+function f(Thing $t): int { return 1; }
+echo Thing::make(), "\n";

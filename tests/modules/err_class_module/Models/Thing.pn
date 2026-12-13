@@ -1,0 +1,2 @@
+class Thing {}
+export function make(): int { return 1; }
