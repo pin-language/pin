@@ -1208,7 +1208,10 @@ PHP_FUNCTION_HINTS = {
     "getallheaders": "request_header(\"Name\") reads one request header (\"\" if absent)",
     "apache_request_headers": "request_header(\"Name\") reads one request header (\"\" if absent)",
     "setcookie": "response_header(\"Set-Cookie\", \"name=value; HttpOnly; Secure; SameSite=Lax\")",
-    "file_get_contents": "http_get($url, [], 5000) for http:// URLs (no file access yet)", "fopen": "no file access yet",
+    "fopen": "file_get_contents($path) / file_put_contents($path, $text [, FILE_APPEND]) read and write a whole "
+             "file (try ...: they can fail)",
+    "fwrite": "file_put_contents($path, $text, FILE_APPEND)", "rmdir": "not in Pin yet (unlink() removes files)",
+    "rename": "not in Pin yet",
     "curl_init": "http_get($url, $headers, $ms) / http_post($url, $headers, $body, $ms)",
     "exec": "run($program, [\"arg\", ...], $ms): no shell, the arguments go to the program as they are",
     "shell_exec": "run($program, [\"arg\", ...], $ms): no shell, so nothing can be injected",
@@ -1253,10 +1256,10 @@ CONSTANTS = {"FILTER_VALIDATE_INT": ("int", 257), "FILTER_VALIDATE_BOOL": ("int"
              "INF": ("float", float("inf")), "PHP_FLOAT_EPSILON": ("float", 2.220446049250313e-16),
              "PHP_FLOAT_MAX": ("float", 1.7976931348623157e308), "PHP_FLOAT_MIN": ("float", 2.2250738585072014e-308),
              "JSON_PRETTY_PRINT": ("int", 128), "JSON_UNESCAPED_SLASHES": ("int", 64), "JSON_UNESCAPED_UNICODE": ("int", 256),
-             "JSON_THROW_ON_ERROR": ("int", 4194304), "STR_PAD_LEFT": ("int", 0), "STR_PAD_RIGHT": ("int", 1), "STR_PAD_BOTH": ("int", 2), "PHP_INT_MAX": ("int", 9223372036854775807), "PHP_INT_MIN": ("int", -9223372036854775808),
+             "JSON_THROW_ON_ERROR": ("int", 4194304), "FILE_APPEND": ("int", 8), "STR_PAD_LEFT": ("int", 0), "STR_PAD_RIGHT": ("int", 1), "STR_PAD_BOTH": ("int", 2), "PHP_INT_MAX": ("int", 9223372036854775807), "PHP_INT_MIN": ("int", -9223372036854775808),
              "PHP_EOL": ("str", "\n")}
 
-BUILTINS = {"json_raw", "json_at", "json_len", "read_line", "http_get", "http_post", "http_stream", "stream_next", "stream_last_id", "run", "await_all", "await_timeout", "hub_publish", "hub_subscribe", "hub_resume", "hub_next", "hub_last_id",
+BUILTINS = {"file_get_contents", "file_put_contents", "file_exists", "is_file", "is_dir", "filesize", "unlink", "mkdir", "scandir", "json_raw", "json_at", "json_len", "read_line", "http_get", "http_post", "http_stream", "stream_next", "stream_last_id", "run", "await_all", "await_timeout", "hub_publish", "hub_subscribe", "hub_resume", "hub_next", "hub_last_id",
             "sse_start", "sse_send", "sse_send_id", "sse_comment", "sleep_ms", "flush", "error", "request_header", "request_has_header", "request_ip", "response_header", "count", "fill", "copy", "sqrt", "intdiv", "strlen", "substr", "strpos", "mb_strlen", "mb_substr", "mb_strpos", "mb_chr", "mb_ord", "grapheme_strlen", "grapheme_substr", "mb_strtolower", "mb_strtoupper", "normalizer_normalize", "sprintf", "printf", "date", "filter_var", "nl2br", "json_validate", "array_key_first", "array_key_last", "ctype_digit", "ctype_alpha", "ctype_alnum", "ctype_space", "ctype_upper", "ctype_lower", "ctype_xdigit", "ksort", "krsort", "asort", "arsort", "range", "array_count_values", "array_flip", "array_combine", "mb_str_split", "fmod", "log", "log10", "exp", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pi", "pow", "is_nan", "is_finite", "is_infinite", "usort", "array_reduce", "array_map", "array_filter", "array_pop", "array_shift", "array_slice", "array_merge", "array_reverse", "array_search", "array_unique", "is_numeric", "str_pad", "mb_str_pad", "ucwords", "strrev", "str_replace", "ltrim", "rtrim", "ucfirst", "lcfirst", "htmlspecialchars", "base64_encode", "base64_decode", "rawurldecode", "urldecode", "number_format", "round", "floor", "ceil", "abs", "max", "min", "in_array", "array_keys", "array_values", "array_sum", "str_contains",
             "str_starts_with", "str_ends_with", "str_repeat", "strtolower", "strtoupper", "trim", "intval",
             "strval", "json_encode", "isset", "array_key_exists", "unset", "serve", "http_status",
@@ -1486,6 +1489,15 @@ declare ptr @pn_jget_raw(ptr, ptr)
 declare ptr @pn_jget_at(ptr, i64)
 declare i64 @pn_jget_len(ptr)
 declare { ptr, ptr } @pn_read_line()
+declare { ptr, ptr } @pn_file_get_contents(ptr)
+declare { i64, ptr } @pn_file_put_contents(ptr, ptr, i64)
+declare i64 @pn_file_exists(ptr)
+declare i64 @pn_is_file(ptr)
+declare i64 @pn_is_dir(ptr)
+declare { i64, ptr } @pn_filesize(ptr)
+declare ptr @pn_unlink(ptr)
+declare ptr @pn_mkdir(ptr)
+declare { ptr, ptr } @pn_scandir(ptr)
 declare ptr @pn_request_header(ptr)
 declare i64 @pn_request_has_header(ptr)
 declare void @pn_response_header(ptr, ptr)
@@ -5604,6 +5616,21 @@ class FuncGen:
         if name == "json_len":
             self.argc(e, 1)
             return self.call("i64", "@pn_jget_len", f"ptr {self.str_arg(e, 0)}"), "int", False
+        if name in ("file_get_contents", "scandir", "filesize", "unlink", "mkdir"):
+            self.argc(e, 1)
+            path = self.str_arg(e, 0)
+            ret = {"file_get_contents": "string", "scandir": "list<string>", "filesize": "int"}.get(name, "void")
+            v = self.failing_call(ret, f"@pn_{name}", [f"ptr {path}"], e.line, f"{name}(...)")
+            return v, ret, is_heap(ret)
+        if name == "file_put_contents":
+            self.argc(e, 2, 3)
+            path, data = self.str_arg(e, 0), self.str_arg(e, 1)
+            flags = self.int_arg(e, 2) if len(args) == 3 else "0"
+            return self.failing_call("int", "@pn_file_put_contents", [f"ptr {path}", f"ptr {data}", f"i64 {flags}"],
+                                     e.line, "file_put_contents(...)"), "int", False
+        if name in ("file_exists", "is_file", "is_dir"):
+            self.argc(e, 1)
+            return self.i64_to_bool(self.call("i64", f"@pn_{name}", f"ptr {self.str_arg(e, 0)}")), "bool", False
         if name == "read_line":
             self.argc(e, 0)
             return self.failing_call("string", "@pn_read_line", [], e.line, "read_line()"), "string", True

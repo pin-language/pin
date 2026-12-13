@@ -11,6 +11,7 @@
 //   jdecode.c  json_decode() into classes: strict checking and reading by position
 //   server.c   the HTTP server, headers, limits, SSE
 //   client.c   the http:// client, run(), read_line()
+//   files.c    file_get_contents, file_put_contents, mkdir, scandir ... (local disk)
 //   sqlite.c   db_* (only with -DPIN_SQLITE); it includes postgres.c (PostgreSQL through libpq, loaded with dlopen)
 #include "runtime/core.c"
 #include "runtime/tasks.c"
@@ -23,4 +24,5 @@
 #include "runtime/text.c"
 #include "runtime/server.c"
 #include "runtime/client.c"
+#include "runtime/files.c"
 #include "runtime/sqlite.c"

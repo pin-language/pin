@@ -1,0 +1,20 @@
+dir not a file
+19 bytes
+5 bytes appended
+สวัสดี
+more
+24 exists file
+replaced
+["a.txt","note.txt"]
+0
+404 409 400 400
+file_get_contents(): build/files_test/latin1.txt is not UTF-8 text (byte 2); Pin strings hold text only
+no no
+409
+400
+404
+mkdir under a file: 409
+unlink a directory: 409
+["409"]
+already gone: 404
+[]
