@@ -274,14 +274,22 @@ static PGresult *pg_query(Db *d, Str *sql, List *params, int64_t kind, const cha
         db_panic(fn, msg);
     }
     int64_t np = params->len, size = 1;
-    if (kind == 3) for (int64_t i = 0; i < np; i++) size += ((Str **)params->data)[i]->len + 1;
-    else size += np * 32;
+    if (kind == 3 || kind == 11) {
+        for (int64_t i = 0; i < np; i++)
+            if (!db_param_null(params, kind, i)) size += ((Str **)params->data)[i]->len + 1;
+    } else size += np * 32;
     p.buf = xmalloc(checked_size(size, 1, 0));
     p.vals = xmalloc(checked_size(np, (int64_t)sizeof(char *), 1));
     char *w = p.buf;
     for (int64_t i = 0; i < np; i++) {
         p.vals[i] = w;
-        if (kind == 3) {
+        if (db_param_null(params, kind, i)) {
+            p.vals[i] = NULL;                            // libpq: a NULL value pointer is SQL NULL
+        } else if (kind == 8) {
+            w += snprintf(w, 32, "%lld", (long long)*(int64_t *)((char *)params->data + i * 16)) + 1;
+        } else if (kind == 9) {
+            w += snprintf(w, 32, "%.17g", *(double *)((char *)params->data + i * 16)) + 1;
+        } else if (kind == 3 || kind == 11) {
             Str *s = ((Str **)params->data)[i];
             if (memchr(s->data, 0, (size_t)s->len)) {
                 pg_run_free(&p);

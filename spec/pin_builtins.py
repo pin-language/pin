@@ -705,6 +705,8 @@ echo db_exec($db, "INSERT INTO items (name, qty) VALUES (?, ?)", ["tea", "5"]), 
   ["The SQL must be a string literal in your code; every value goes in a `?` placeholder and in the list "
    "(`list<string>`, `list<int>` or `list<float>`). SQL built from variables does not compile, so a client "
    "cannot inject SQL.",
+   "A value may be null — `[$name, null]`, a `?string` / `?int` / `?float` variable, or a `list<?string>` — and is "
+   "then SQL NULL (on SQLite and PostgreSQL alike).",
    "Returns -1 when a constraint (UNIQUE, NOT NULL, CHECK, FOREIGN KEY) refuses the change — `db_error($db)` "
    "says which. Any other error (bad SQL, wrong number of values) is a bug and panics.",
    'One statement per call. Numbers can be passed as strings: SQLite stores `"2"` in an INTEGER column as 2, '

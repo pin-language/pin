@@ -1004,6 +1004,9 @@ def esize(t):
 # Map value kinds for ?int / ?float / ?bool: the value in the entry's 8-byte slot, and null as bit 2 of the entry's
 # "alive" word right after it (runtime/values.c Entry: alive = 1 has a value, 3 is null). 8 + the kind of the value.
 OPT_KIND = {"?int": 8, "?float": 9, "?bool": 10}
+# The kinds of the value lists db_exec / db_query / db_json take (runtime db_prepare / pg_query): a null item
+# is SQL NULL. ?string items are string pointers that may be NULL; ?int / ?float items are 16-byte pairs.
+SQL_PARAM_KIND = {"int": 0, "float": 1, "string": 3, "?int": 8, "?float": 9, "?string": 11}
 
 
 def kind_of(t):
@@ -4160,11 +4163,13 @@ class FuncGen:
         return self.str_arg(e, 1)
 
     def params_arg(self, e, i):
-        v, t = self.borrow(e.args[i], "list<string>")
-        if not is_list(t) or elem_of(t) not in ("int", "float", "string"):
+        a = e.args[i]                            # a literal with items types itself: [$name, null] is list<?string>
+        v, t = self.borrow(a, None if a.kind == "listlit" and a.items else "list<string>")
+        if not is_list(t) or elem_of(t) not in SQL_PARAM_KIND:
             raise CompileError(f"{e.name}() argument {i + 1} must be a list of values for the ? placeholders "
-                               f'(list<string>, list<int> or list<float>), e.g. ["tea", "2"]; got {t}', e.line)
-        return v, KIND[elem_of(t)]
+                               f'(list<string>, list<int> or list<float>, or ?string / ?int / ?float items, '
+                               f'where null is SQL NULL), e.g. ["tea", "2"]; got {t}', e.line)
+        return v, SQL_PARAM_KIND[elem_of(t)]
 
     def db_rows_into(self, e, hint):
         """db_all($db, $sql, $params) -> list<C>, db_one(...) -> ?C: the rows as objects of the class where the
