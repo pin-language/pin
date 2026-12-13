@@ -64,6 +64,12 @@ Later the same day: null SQL values (list<?string> etc.), relationships and pagi
 pin-language/benchmarks `laravel/` (Pin+Tack ~1.5× Laravel for Rust's req/s, 1/5 memory; its worse p99 there came from CPU contention with the
 client on the same cores + no work stealing in Pin — client on 2 CPUs: Pin's p99 is lower. Open: work stealing.
 Fixed: macOS accept burst landing on one worker, runtime/server.c).
+Then (same day, all in tack only; docs `design/tack.md` L3–L6): queues, scheduler, cache, policies, seeders,
+eager loading (L3, Pin got `flush()` and a clear error for functions named like built-ins); views as
+Twig/Jinja-style `.html` compiled at build (owner chose this over Blade and over JSX-style components); mail
+(log / http mailers, no SMTP) and many-to-many; password reset, e-mail verification, a typed query builder per
+model (SQL from literals only, so it passes Pin's G6 rule), factories. tack 81/81 incl. PostgreSQL. All local
+commits; the owner reviews and pushes. Open: orWhere/joins, work stealing in the scheduler, WebSocket, file storage.
 
 **Tack M1–M6 are built** (2026-10-26 / 2026-11-08): github.com/pin-language/tack, branch `next` (its default:
 the first push; the repository is **private**), local clone ../pin-tack. M1 file routing, M2 OpenAPI 3.1 from
