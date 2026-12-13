@@ -69,7 +69,10 @@ eager loading (L3, Pin got `flush()` and a clear error for functions named like 
 Twig/Jinja-style `.html` compiled at build (owner chose this over Blade and over JSX-style components); mail
 (log / http mailers, no SMTP) and many-to-many; password reset, e-mail verification, a typed query builder per
 model (SQL from literals only, so it passes Pin's G6 rule), factories. tack 81/81 incl. PostgreSQL. All local
-commits; the owner reviews and pushes. Open: orWhere/joins, work stealing in the scheduler, WebSocket, file storage.
+commits; the owner reviews and pushes. Later: whereAny (OR in parentheses), files (L7: text via multipart + a
+database disk, binary only via S3 presigned URLs because strings are UTF-8), and in Pin: PHP's \x / octal /
+\u{} escapes (non-UTF-8 result = compile error) and hash_hmac_hex() for SigV4. pin 351/351, tack 82/82.
+Open: joins in the builder, work stealing in the scheduler, WebSocket, SMTP, file built-ins (a language decision).
 
 **Tack M1–M6 are built** (2026-10-26 / 2026-11-08): github.com/pin-language/tack, branch `next` (its default:
 the first push; the repository is **private**), local clone ../pin-tack. M1 file routing, M2 OpenAPI 3.1 from
