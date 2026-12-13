@@ -33,6 +33,8 @@ static __thread Conn *done_conns;
 // most PN_MAX_CONNS connections are open at once. A handler that is still working (waiting) is not timed out.
 static int64_t read_timeout_ms = 15000, idle_timeout_ms = 60000, write_timeout_ms = 30000, max_conns = 10000;
 static int64_t open_conns;          // all workers (atomic)
+static __thread int64_t my_conns;   // this worker's open connections
+static int64_t serve_nthreads = 1;  // workers serve() started
 
 static int64_t env_ms(const char *name, int64_t dflt) {
     const char *v = getenv(name);
@@ -639,6 +641,7 @@ static void say_and_close(int fd, int status) {
 static void conn_free(Conn *c) {
     free(c->in); free(c->out); free(c);
     __atomic_sub_fetch(&open_conns, 1, __ATOMIC_RELAXED);
+    my_conns--;
 }
 
 // Close a connection. If its request is still being handled, the Conn stays until the request ends.
@@ -714,7 +717,14 @@ static void *worker(void *arg) {
             if (c == wake) { hub_drain(); continue; }
             if (c && c->kind == 1) { fd_fired((FdWait *)c); continue; }   // a task's socket or pipe
             if (!c) {                                         // new connections
-                for (;;) {
+                for (int got = 0;; got++) {
+                    // macOS (one listener shared by all workers): after the first, keep accepting only while this
+                    // worker holds no more than its share. A connection stays on the worker that accepted it, and
+                    // the greedy loop let one worker take most of a burst (64 at once: 22, 17, 14, 4, 3, 3, 1, 0).
+                    // Linux: SO_REUSEPORT listeners, the kernel spreads them; each worker takes all of its own.
+                    if (got > 0 && shared_listener >= 0 && serve_nthreads > 1 &&
+                        my_conns * serve_nthreads > __atomic_load_n(&open_conns, __ATOMIC_RELAXED) + serve_nthreads)
+                        break;
                     int fd = accept_conn(lfd);
                     if (fd < 0) break;
                     if (__atomic_add_fetch(&open_conns, 1, __ATOMIC_RELAXED) > max_conns) {
@@ -722,6 +732,7 @@ static void *worker(void *arg) {
                         say_and_close(fd, 503);               // too many open: refuse instead of running out
                         continue;
                     }
+                    my_conns++;
                     int one = 1;
                     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
                     Conn *nc = calloc(1, sizeof(Conn));
@@ -813,6 +824,7 @@ void pn_serve(int64_t port, Handler handler) {
     write_timeout_ms = env_ms("PN_WRITE_TIMEOUT_MS", write_timeout_ms);
     max_conns = env_ms("PN_MAX_CONNS", max_conns);
     int threads = serve_threads();
+    serve_nthreads = threads;
 #ifdef __APPLE__
     shared_listener = open_listener(listen_port);
 #endif
