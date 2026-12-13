@@ -89,7 +89,7 @@ class Node:
 
 
 TYPE_NAMES = {"int", "float", "bool", "string", "list", "map", "void", "db", "rows", "sub", "stream"}
-ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", '"': '"', "'": "'", "$": "$", "0": "\0"}
+ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", '"': '"', "'": "'", "$": "$", "e": "\x1b", "v": "\v", "f": "\f"}
 INTERP_RE = re.compile(r"(?<!\\)(\{\$[^{}\"]*\}|\$[A-Za-z_]\w*(?:->[A-Za-z_]\w*)?)")
 
 
@@ -103,19 +103,57 @@ def set_line(node, line):
             set_line(v, line)
 
 
-def unescape(body, double):
+def byte_char(b):
+    """One byte of a string literal: ASCII as itself, 0x80-0xFF as a lone surrogate (Python's surrogateescape), so
+    "\\xc3\\xa9" encodes back to those two bytes (é) with encode_lit(). unescape() refuses bytes that are not UTF-8."""
+    return chr(b) if b < 0x80 else chr(0xDC00 + b)
+
+
+def encode_lit(s):
+    return s.encode("utf-8", "surrogateescape")
+
+
+def unescape(body, double, line=None):
     if not double:
         return body.replace("\\'", "'").replace("\\\\", "\\")
     out, i = [], 0
     while i < len(body):
         c = body[i]
-        if c == "\\" and i + 1 < len(body) and body[i + 1] in ESCAPES:
-            out.append(ESCAPES[body[i + 1]])
+        nxt = body[i + 1] if i + 1 < len(body) else ""
+        if c == "\\" and nxt == "x" and i + 2 < len(body) and body[i + 2] in "0123456789abcdefABCDEF":
+            j = i + 2                                   # PHP: \x and one or two hex digits = that byte
+            while j < len(body) and j < i + 4 and body[j] in "0123456789abcdefABCDEF":
+                j += 1
+            out.append(byte_char(int(body[i + 2:j], 16)))
+            i = j
+        elif c == "\\" and nxt in "01234567" and nxt != "":
+            j = i + 1                                   # PHP: \ and one to three octal digits = that byte
+            while j < len(body) and j < i + 4 and body[j] in "01234567":
+                j += 1
+            out.append(byte_char(int(body[i + 1:j], 8) & 0xFF))
+            i = j
+        elif c == "\\" and nxt == "u" and body[i + 2:i + 3] == "{":
+            end = body.find("}", i + 3)                 # PHP: \u{1F600} = that code point in UTF-8
+            hexd = body[i + 3:end] if end > 0 else ""
+            if not hexd or any(h not in "0123456789abcdefABCDEF" for h in hexd) or int(hexd, 16) > 0x10FFFF \
+                    or 0xD800 <= int(hexd, 16) <= 0xDFFF:
+                raise CompileError("\\u{...} needs a Unicode code point in hex, like \\u{e9} or \\u{1F600}", line)
+            out.append(chr(int(hexd, 16)))
+            i = end + 1
+        elif c == "\\" and nxt in ESCAPES and nxt != "":
+            out.append(ESCAPES[nxt])
             i += 2
         else:
             out.append(c)
             i += 1
-    return "".join(out)
+    s = "".join(out)
+    try:
+        encode_lit(s).decode("utf-8")
+    except UnicodeDecodeError:
+        raise CompileError("this string's \\x or octal escapes do not make valid UTF-8: every Pin string is UTF-8 "
+                           "(design/strings.md ST1), so raw bytes such as \"\\x89\" cannot be written; "
+                           "\"\\xc3\\xa9\" (é) can", line)
+    return s
 
 
 # ----------------------------------------------------------------------------- parser
@@ -785,9 +823,9 @@ class Parser:
                             part = Node("field", t.line, obj=part, name=f)
                         parts.append(part)
                     elif piece:
-                        parts.append(Node("str", t.line, val=unescape(piece, True)))
+                        parts.append(Node("str", t.line, val=unescape(piece, True, t.line)))
                 return Node("interp", t.line, parts=parts)
-            return Node("str", t.line, val=unescape(body, double))
+            return Node("str", t.line, val=unescape(body, double, t.line))
         if t.kind == "VAR":
             self.eat()
             return Node("var", t.line, name=t.val)
@@ -1225,7 +1263,7 @@ BUILTINS = {"json_raw", "json_at", "json_len", "read_line", "http_get", "http_po
             "wrapping_add", "wrapping_sub", "wrapping_mul", "explode", "implode", "sort", "rsort",
             "url_path", "query_param", "form_param", "query_has", "form_has", "floatval", "json_has",
             "db_open", "db_exec", "db_query", "db_json", "db_next", "db_int", "db_float", "db_string",
-            "db_is_null", "db_last_id", "db_error", "db_pool", "db_all", "db_one", "hash", "hash_hmac", "hash_equals", "random_token",
+            "db_is_null", "db_last_id", "db_error", "db_pool", "db_all", "db_one", "hash", "hash_hmac", "hash_hmac_hex", "hash_equals", "random_token",
             "random_int", "password_hash", "password_verify", "env", "time", "request_deadline", "ord", "chr", "rawurlencode", "json_decode", "__jd_doc", "__jd_object", "__jd_field",
             "__jd_int", "__jd_float", "__jd_bool", "__jd_string", "__jd_first", "__jd_next", "__jd_mfirst",
             "__jd_key", "__jd_val", "__jd_mnext", "__jd_has", "__jd_null", "json_string", "json_int", "json_float",
@@ -1347,6 +1385,7 @@ declare i64 @pn_ord(ptr)
 declare ptr @pn_chr(i64)
 declare ptr @pn_rawurlencode(ptr)
 declare ptr @pn_hash_hmac_sha256(ptr, ptr)
+declare ptr @pn_hash_hmac_hex(ptr, ptr)
 declare i64 @pn_hash_equals(ptr, ptr)
 declare ptr @pn_random_token(i64)
 declare i64 @pn_random_int(i64, i64)
@@ -1640,7 +1679,7 @@ class Module:
                     helpers += gen_helper(self, name, kind, t)
         h = ["; generated by pinac (prototype)", "%List = type { i64, i64, ptr }"]
         for s, name in self.lits.items():
-            data = s.encode("utf-8") + b"\0"
+            data = encode_lit(s) + b"\0"
             enc = "".join(chr(b) if 32 <= b < 127 and b not in (34, 92) else f"\\{b:02X}" for b in data)
             n = len(data)
             h.append(f'{name} = private unnamed_addr constant {{ i64, i64, [{n} x i8] }} '
@@ -3278,7 +3317,7 @@ class FuncGen:
 
     # --- strings
     def concat(self, parts, line):
-        est = sum(len(p.val.encode()) for p in parts if p.kind == "str") + 16 * sum(p.kind != "str" for p in parts)
+        est = sum(len(encode_lit(p.val)) for p in parts if p.kind == "str") + 16 * sum(p.kind != "str" for p in parts)
         s = self.call("ptr", "@pn_str_new", f"i64 {est}")
         for p in parts:
             s = self.append_part(s, p, line)
@@ -4662,15 +4701,15 @@ class FuncGen:
             if ret == "bool":
                 return self.i64_to_bool(self.call("i64", fn, *vals)), "bool", False
             return self.call(llty(ret), fn, *vals), ret, ret == "string"
-        if name in ("hash", "hash_hmac"):
+        if name in ("hash", "hash_hmac", "hash_hmac_hex"):
             self.argc(e, 2 if name == "hash" else 3)
             if args[0].kind != "str" or args[0].val != "sha256":
                 raise CompileError(f'{name}(): Pin has only "sha256" (MD5 and SHA-1 are broken): '
                                    f'{name}("sha256", ...)', e.line)
             if name == "hash":
                 return self.call("ptr", "@pn_hash_sha256", f"ptr {self.str_arg(e, 1)}"), "string", True
-            return self.call("ptr", "@pn_hash_hmac_sha256", f"ptr {self.str_arg(e, 1)}",
-                             f"ptr {self.str_arg(e, 2)}"), "string", True
+            fn = "@pn_hash_hmac_hex" if name == "hash_hmac_hex" else "@pn_hash_hmac_sha256"
+            return self.call("ptr", fn, f"ptr {self.str_arg(e, 1)}", f"ptr {self.str_arg(e, 2)}"), "string", True
         if name == "request_deadline":
             self.argc(e, 1)
             self.call("void", "@pn_request_deadline", f"i64 {self.int_arg(e, 0)}")
@@ -7045,7 +7084,8 @@ def literal_src(e):
         return "true" if e.val else "false"
     if e.kind == "str":
         out = "".join({"\\": "\\\\", '"': '\\"', "$": "\\$", "\n": "\\n", "\t": "\\t", "\r": "\\r"}.get(c, c)
-                      for c in e.val)
+                      if " " <= c < "\x7f" or c in "\n\t\r" or ord(c) >= 0xA0 and not 0xD800 <= ord(c) <= 0xDFFF
+                      else "".join(f"\\x{b:02x}" for b in encode_lit(c)) for c in e.val)
         return f'"{out}"'
     if e.kind == "unary":
         return "-" + literal_src(e.e)

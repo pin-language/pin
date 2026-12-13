@@ -1063,6 +1063,15 @@ echo strlen($sig), " ", hash_equals($sig, hash_hmac("sha256", "user=7", "server-
   ['`$algo` must be the literal `"sha256"`.',
    "Compare a signature that came from a client with `hash_equals()`, never `==`."],
   php="Same argument order as PHP: algorithm, data, key.")
+f("hash_hmac_hex", SEC, 'hash_hmac_hex(string $algo, string $data, string $hex_key): string',
+  "HMAC-SHA256 with a key given as hex (another HMAC's output): chained keys, as AWS Signature V4 derives them.",
+  r'''$k = hash_hmac("sha256", "20130524", "AWS4" . "secret");     // hex
+$k2 = hash_hmac_hex("sha256", "us-east-1", $k);                   // keyed by those 32 bytes, not by the hex text
+echo strlen($k2), " ", $k2 == hash_hmac("sha256", "us-east-1", $k) ? "same" : "different", "\n";''',
+  ['`$algo` must be the literal `"sha256"`. A key that is not hex (an even number of `0-9 a-f`) panics.',
+   "Pin strings are UTF-8, so PHP's raw output (`hash_hmac(..., true)`) cannot exist; this takes the hex form "
+   "of such a key instead."],
+  php="`hash_hmac('sha256', $data, hex2bin($hex_key))`.")
 f("hash_equals", SEC, "hash_equals(string $known, string $user): bool",
   "Compare two strings in a time that does not depend on where they differ.",
   r'''echo hash_equals("abc", "abc") ? "same" : "differ", " ", hash_equals("abc", "abd") ? "same" : "differ", "\n";''',
