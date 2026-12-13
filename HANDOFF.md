@@ -60,6 +60,8 @@ named like its exported class gives the class by its plain name (`import app/Mod
 `Post::find()`), in `resolve_type`. Tests: tack 67/67 incl. PostgreSQL; pin run_tests green. Design and what
 is not done: docs `design/tack.md` "Laravel style (L1)". Open: list<?string> for SQL values (models write NULL
 with CASE today), relationships, pagination, a build-checked query builder, a benchmark vs Laravel for Rust.
+Later the same day: null SQL values (list<?string> etc.), relationships and pagination built; benchmark in
+pin-language/benchmarks `laravel/` (Pin+Tack ~1.5× Laravel for Rust's req/s, 1/5 memory, worse p99 — open).
 
 **Tack M1–M6 are built** (2026-10-26 / 2026-11-08): github.com/pin-language/tack, branch `next` (its default:
 the first push; the repository is **private**), local clone ../pin-tack. M1 file routing, M2 OpenAPI 3.1 from
