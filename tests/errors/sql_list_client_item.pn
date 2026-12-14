@@ -1,0 +1,7 @@
+function handle(string $method, string $path, string $body): string throws {
+    $db = db_open(":memory:");
+    $cols = ["id", "name"];
+    $cols[] = query_param($path, "col");        // a client value in the list: its items are not literal any more
+    return db_json($db, "SELECT " . $cols[1] . " FROM t", []);
+}
+serve(8080, "handle");

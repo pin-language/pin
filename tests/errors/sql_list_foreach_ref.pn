@@ -1,0 +1,4 @@
+$cols = ["id", "name"];
+foreach ($cols as &$c) { $c = env("COL"); }     // changed through a reference
+$db = db_open(":memory:");
+echo db_json($db, "SELECT " . $cols[0] . " FROM t", []), "\n";

@@ -530,18 +530,29 @@ class Parser:
         return s
 
     def if_(self):
-        line = self.eat("if").line
-        self.eat("(")
-        cond = self.expr()
-        self.eat(")")
-        then = self.statement()
-        els = None
-        if self.at("elseif", "IDENT"):
-            self.toks[self.i] = Tok("IDENT", "if", self.cur.line)
-            els = self.if_()
-        elif self.accept("else"):
-            els = self.if_() if self.at("if", "IDENT") else self.statement()
-        return Node("if", line, cond=cond, then=then, els=els)
+        """if / elseif / else if / else. A chain is read in a loop (each elseif becomes the els of the one
+        before), not by recursion: generated code can have chains of thousands of branches (pin#7)."""
+        first = last = None
+        while True:
+            line = self.eat("if").line
+            self.eat("(")
+            cond = self.expr()
+            self.eat(")")
+            then = self.statement()
+            node = Node("if", line, cond=cond, then=then, els=None)
+            if last is None:
+                first = node
+            else:
+                last.els = node
+            last = node
+            if self.at("elseif", "IDENT"):
+                self.toks[self.i] = Tok("IDENT", "if", self.cur.line)
+                continue
+            if self.accept("else"):
+                if self.at("if", "IDENT"):
+                    continue
+                last.els = self.statement()
+            return first
 
     def simple(self):
         t = self.cur
@@ -773,15 +784,22 @@ class Parser:
         return Node("closure", t.line, params=params, uses=uses, ret=ret, throws=throws, body=body, arrow=arrow)
 
     def args(self):
-        """( a, b, &$c )"""
+        """( a, b, &$c ) and PHP 8's named arguments ( a, status: "open", notes: "x" )"""
         self.eat("(")
         args = []
         while not self.at(")"):
+            named = None
+            if self.cur.kind == "IDENT" and self.toks[self.i + 1].kind == "OP" and self.toks[self.i + 1].val == ":":
+                named = self.eat()
+                self.eat(":")
+            elif any(a.kind == "named" for a in args):
+                raise CompileError("a positional argument cannot come after a named one", self.cur.line)
             if self.at("&"):
                 t = self.eat()
-                args.append(Node("ref", t.line, e=self.postfix()))
+                a = Node("ref", t.line, e=self.postfix())
             else:
-                args.append(self.expr())
+                a = self.expr()
+            args.append(Node("named", named.line, name=named.val, e=a) if named else a)
             if not self.accept(","):
                 break
         self.eat(")")
@@ -1535,6 +1553,8 @@ class Module:
         self.params = {}        # key -> [(type, name, ref)]
         self.defaults = {}      # key -> [default expression or None] per parameter
         self.throws = {}        # key -> declared `throws`
+        self.bodies = {}        # key -> (func node, module id, import table): for the SQL literal check (pin#8)
+        self.sql_lits = {}      # key -> literal pieces its result is built from, or None (cache of sql_literal_fn)
         self.handler = None
         self.inferring = False  # compiling methods only to find out which ones change $this (R6)
         self.go_funcs = []      # IR of the functions that run a `go` call inside its task
@@ -2373,7 +2393,7 @@ class FuncGen:
                     elif st.kind == "decl":
                         x.kills.setdefault(st.name, []).append(st.order)
         walk(nodes)
-        self.trusted_sql = trusted_sql_vars(nodes, [n for _, n, _ in self.params])
+        self.trusted_sql = trusted_sql_vars(nodes, [n for _, n, _ in self.params], (), self.sql_call)
 
     def live_use(self, name, at):
         """Line of a read of `name` that can happen after point `at`, or None."""
@@ -2897,6 +2917,9 @@ class FuncGen:
         if k == "ref":
             raise CompileError("& goes only in front of an argument of a function or method that changes it, "
                                "e.g. discount(&$order)", e.line)
+        if k == "named":
+            raise CompileError(f"named arguments ({e.name}: ...) work for functions, methods and constructors you "
+                               f"write, not here", e.line)
         raise CompileError(f"cannot use {k} here", e.line)
 
     # --- classes and paths
@@ -3111,7 +3134,35 @@ class FuncGen:
                                        f"Pass copy(...) of what they need, or read it into a variable first", line)
 
     def with_defaults(self, e, params, defaults, who):
-        """The call's arguments, with the defaults of the parameters it leaves out at the end."""
+        """The call's arguments, with the defaults of the parameters it leaves out at the end. Named arguments
+        (PHP 8: f(1, status: "open")) go to the parameter of that name; a parameter left out between them takes
+        its default. Arguments are evaluated in parameter order."""
+        if any(a.kind == "named" for a in e.args):
+            names = [pn.lstrip("$") for _, pn, _ in params]
+            pos = [a for a in e.args if a.kind != "named"]
+            if len(pos) > len(params):
+                raise CompileError(f"{who}() takes {len(params)} argument(s) but got {len(pos)} before the named ones",
+                                   e.line)
+            full = list(pos) + [None] * (len(params) - len(pos))
+            for a in e.args:
+                if a.kind != "named":
+                    continue
+                if a.name not in names:
+                    raise CompileError(f"{who}() has no parameter ${a.name} (it has: "
+                                       f"{', '.join('$' + n for n in names) or 'none'})", a.line)
+                i = names.index(a.name)
+                if full[i] is not None:
+                    raise CompileError(f"{who}(): ${a.name} is given twice", a.line)
+                full[i] = a.e
+            for i, a in enumerate(full):
+                if a is None:
+                    if defaults and defaults[i] is not None:
+                        full[i] = copy.deepcopy(defaults[i])
+                    else:
+                        raise CompileError(f"{who}() needs ${names[i]} (it has no default)", e.line)
+            kw = {k: v for k, v in e.__dict__.items() if k not in ("kind", "line")}
+            kw["args"] = full
+            return Node(e.kind, e.line, **kw)
         need = sum(1 for d in defaults if d is None) if defaults else len(params)
         if len(e.args) > len(params) or len(e.args) < need:
             want = f"{need} to {len(params)}" if need != len(params) else f"{len(params)}"
@@ -4187,31 +4238,49 @@ class FuncGen:
                                + (" — open one with $db = db_open(\"app.db\");" if want == "db" else ""), e.line)
         return v
 
+    def sql_call(self, e, arg_ok):
+        """Literal pieces of a call to a function that returns literal-only SQL (pin#8), or None."""
+        return sql_call_pieces(self.mod, e, self.modid, self.imports or {}, arg_ok)
+
     def sql_arg(self, e):
         """The SQL must be written in the program; values go through ? placeholders. That rules out SQL
-        injection: nothing a client sends can become part of the SQL text."""
+        injection: nothing a client sends can become part of the SQL text. Literal pieces are string literals,
+        variables built only from them, and calls to functions that return only such pieces (pin#8)."""
         trusted = getattr(self, "trusted_sql", set())
 
         def literal(n):
             return n.kind == "str" or (n.kind == "var" and n.name in trusted) or \
-                (n.kind == "bin" and n.op == "." and literal(n.l) and literal(n.r))
+                (n.kind == "bin" and n.op == "." and literal(n.l) and literal(n.r)) or \
+                (n.kind == "call" and self.sql_call(n, literal) is not None) or \
+                (n.kind == "index" and sql_item_ok(n, trusted)) or \
+                (n.kind == "ternary" and n.a is not None and literal(n.a) and literal(n.b))
         if not literal(e.args[1]):
             raise CompileError(
                 f"{e.name}(): write the SQL as string literals in the code and pass values with ? placeholders, "
                 f'e.g. {e.name}($db, "SELECT * FROM t WHERE id = ?", [strval($id)]). A variable works too when it is '
-                f'built only from literals: $sql = "SELECT ..."; if ($sort == "qty") {{ $sql .= " ORDER BY qty"; }}. '
+                f'built only from literals: $sql = "SELECT ..."; if ($sort == "qty") {{ $sql .= " ORDER BY qty"; }}, an item of a '
+                f'list or map of literals ($cols[$i] with $cols = ["id", "name"]), or a function that returns only '
+                f'literals. '
                 f"SQL built from other values could let a client inject SQL", e.line)
 
         def text(n):                            # the literal text; a variable's pieces are checked one by one below
             if n.kind == "str":
                 return n.val
-            if n.kind == "var":
+            if n.kind in ("var", "call", "index", "ternary"):
                 return ""
             return text(n.l) + text(n.r)
 
         def var_pieces(n):
             if n.kind == "var":
                 return trusted[n.name]
+            if n.kind == "call":
+                return self.sql_call(n, literal) or []
+            if n.kind == "index":
+                while n.kind == "index":
+                    n = n.seq
+                return trusted.get(n.name, []) if n.kind == "var" else []
+            if n.kind == "ternary":
+                return [text(n.a) + "".join(var_pieces(n.a)), text(n.b) + "".join(var_pieces(n.b))]
             return var_pieces(n.l) + var_pieces(n.r) if n.kind == "bin" else []
         why = session_sql(text(e.args[1])) or next(filter(None, map(session_sql, var_pieces(e.args[1]))), None)
         if why:
@@ -4647,6 +4716,9 @@ class FuncGen:
 
     def builtin(self, e, hint):
         name, args = e.name, e.args
+        if any(a.kind == "named" for a in args):
+            raise CompileError(f"{name}() is a built-in: pass its arguments in order (named arguments work for "
+                               f"functions, methods and constructors you write)", e.line)
         if name == "error":
             self.argc(e, 2)
             code = self.int_arg(e, 0)
@@ -6586,25 +6658,40 @@ class FuncGen:
         return v
 
     def if_(self, s):
-        yes, no = self.null_facts(s.cond)
-        v = self.cond(s.cond)
-        then, els, end = self.newlabel("then"), self.newlabel("else"), self.newlabel("endif")
-        self.emit(f"br i1 {v}, label %{then}, label %{els}")
-        start = self.flow
-        self.flow = start.copy()
-        self.flow.nonnull |= yes
-        self.place_label(then)
-        self.stmt(s.then)
-        then_flow = self.flow
-        if not self.term:
-            self.emit(f"br label %{end}")
-        self.flow = start.copy()
-        self.flow.nonnull |= no
-        self.place_label(els)
-        if s.els:
-            self.stmt(s.els)
-        self.place_label(end)
-        self.flow = Flow.merge([then_flow, self.flow], start)
+        """An if / elseif chain, walked in a loop rather than by recursion (pin#7). The result is the same as
+        compiling each elseif as an if nested in the else before it: the same labels in the same order, and
+        merging every branch's flow at once equals merging them pairwise (Flow.merge only intersects and unites)."""
+        branch_flows, ends, first_start, node = [], [], None, s
+        while True:
+            if node is not s:
+                self.at = getattr(node, "order", self.at)     # as stmt() does for the nested if
+            yes, no = self.null_facts(node.cond)
+            v = self.cond(node.cond)
+            then, els, end = self.newlabel("then"), self.newlabel("else"), self.newlabel("endif")
+            self.emit(f"br i1 {v}, label %{then}, label %{els}")
+            start = self.flow
+            if first_start is None:
+                first_start = start
+            self.flow = start.copy()
+            self.flow.nonnull |= yes
+            self.place_label(then)
+            self.stmt(node.then)
+            branch_flows.append(self.flow)
+            if not self.term:
+                self.emit(f"br label %{end}")
+            ends.append(end)
+            self.flow = start.copy()
+            self.flow.nonnull |= no
+            self.place_label(els)
+            if node.els is not None and node.els.kind == "if":
+                node = node.els
+                continue
+            if node.els:
+                self.stmt(node.els)
+            break
+        for end in reversed(ends):
+            self.place_label(end)
+        self.flow = Flow.merge(branch_flows + [self.flow], first_start)
 
     def loop(self, cond, step, body, node):
         head, bodyl, stepl, end = (self.newlabel(x) for x in ("loop", "body", "step", "endloop"))
@@ -6888,6 +6975,49 @@ TBAA = """
 """
 
 
+
+# ----------------------------------------------------------------------------- deep programs
+# The parser and the if/elseif codegen walk long chains in loops, but several AST walks still recurse once per
+# nesting level, and generated code (Tack's query builders) can nest an elseif chain thousands deep. Python's
+# default limit (1000 frames) failed at ~490 branches (pin#7). So the entry points run on a thread with a large
+# stack and a high recursion limit; a program has to nest about 50,000 levels before that limit is reached.
+import threading
+_DEEP_STACK = 512 * 1024 * 1024
+_DEEP_LIMIT = 200000
+_deep_local = threading.local()
+
+
+def deep(fn):
+    def run(*args, **kwargs):
+        if getattr(_deep_local, "inside", False):
+            return fn(*args, **kwargs)
+        box = {}
+
+        def body():
+            _deep_local.inside = True
+            try:
+                box["r"] = fn(*args, **kwargs)
+            except BaseException as e:      # handed to the caller's thread unchanged
+                box["e"] = e
+        old_size = threading.stack_size()
+        old_limit = sys.getrecursionlimit()
+        threading.stack_size(_DEEP_STACK)
+        sys.setrecursionlimit(max(old_limit, _DEEP_LIMIT))
+        try:
+            t = threading.Thread(target=body, daemon=True)   # Ctrl-C still ends the process
+            t.start()
+            t.join()
+        finally:
+            threading.stack_size(old_size)
+            sys.setrecursionlimit(old_limit)
+        if "e" in box:
+            raise box["e"]
+        return box.get("r")
+    run.__name__, run.__doc__, run.__wrapped__ = fn.__name__, fn.__doc__, fn
+    return run
+
+
+@deep
 def parse_file(path, src=None):
     try:
         src = read_source(path) if src is None else src
@@ -7169,6 +7299,7 @@ def decoder_types(t, seen=None):
     return seen
 
 
+@deep
 def compile_file(path, src=None):
     """Compile the program whose main file is `path`, with every module it imports, into one LLVM module."""
     main_path = os.path.abspath(path)
@@ -7288,6 +7419,7 @@ def compile_file(path, src=None):
             mod.funcs[key] = ([t for t, _, _ in ps], resolve_type(f.ret, mid, table, f.line, file))
             mod.exported[key] = getattr(f, "exported", False) or not mid
             mod.throws[key] = bool(getattr(f, "throws", False))
+            mod.bodies[key] = (f, mid, table)
 
     def gen_method(m):
         ci = m.cls
@@ -7577,12 +7709,17 @@ PRAGMA_OK = {"table_info", "table_xinfo", "table_list", "index_info", "index_xin
              "optimize", "data_version", "schema_version", "freelist_count", "page_count"}
 
 
-def trusted_sql_vars(body, params):
+def trusted_sql_vars(body, params, trusted_params=(), call_pieces=None):
     """Variables whose every value is built from string literals only (postgres.md G6): every write to them is
     `= <literal pieces>` or `.= <literal pieces>`, where a piece is a string literal or another such variable.
     They may be passed to db_* as SQL: nothing a client sends can be part of their text. Flow-insensitive (all
     writes in the function count), which is simple and sound."""
     writes = {}
+
+    def root_var(e):                            # $xs in $xs[1], $t[$i][$j], $xs[]
+        while e.kind in ("index", "append"):
+            e = e.seq
+        return e.name if e.kind == "var" else None
 
     def scan(x):
         if isinstance(x, (list, tuple)):
@@ -7593,12 +7730,17 @@ def trusted_sql_vars(body, params):
             return
         if x.kind == "assign" and x.target.kind == "var":
             writes.setdefault(x.target.name, []).append((x.op, x.val))
+        elif x.kind == "assign" and x.target.kind in ("index", "append") and root_var(x.target):
+            # an item written into a list / map: it must be literal too (the "=" of item writes)
+            writes.setdefault(root_var(x.target), []).append(("item", x.val) if x.op == "=" else None)
         elif x.kind == "decl":
             writes.setdefault(x.name, []).append(("=", x.val) if x.val is not None else None)
         elif x.kind == "foreach":
             for n in (x.key, x.var):
                 if n:
                     writes.setdefault(n, []).append(None)
+            if getattr(x, "ref", False) and x.seq.kind == "var":     # foreach ($xs as &$v) can change the items
+                writes.setdefault(x.seq.name, []).append(None)
         elif x.kind in ("try", "trystmt") and getattr(x, "var", None):
             writes.setdefault(x.var, []).append(None)
         elif x.kind == "ref" and x.e.kind == "var":
@@ -7609,13 +7751,25 @@ def trusted_sql_vars(body, params):
     scan(body)
     for p in params:
         writes.setdefault(p, []).append(None)
-    trusted = {n for n, ws in writes.items() if all(w is not None and w[0] in ("=", ".=") for w in ws)}
+    for p in trusted_params:                    # a helper's string parameters: checked at each call instead
+        writes.setdefault(p, [])
+    trusted = {n for n, ws in writes.items() if all(w is not None and w[0] in ("=", ".=", "item") for w in ws)}
 
     def pieces_ok(e, ok):
         if e.kind == "str":
             return True
+        if e.kind == "listlit":                 # a list / map of literal pieces: its items are literal (pin, tack#3)
+            return all(pieces_ok(i, ok) for i in e.items)
+        if e.kind == "maplit":
+            return all(pieces_ok(v, ok) for _, v in e.pairs)
+        if e.kind == "index":
+            return sql_item_ok(e, ok)
+        if e.kind == "ternary" and e.a is not None:     # $desc ? " DESC" : "": either side is literal
+            return pieces_ok(e.a, ok) and pieces_ok(e.b, ok)
         if e.kind == "bin" and e.op == ".":
             return pieces_ok(e.l, ok) and pieces_ok(e.r, ok)
+        if e.kind == "call" and call_pieces is not None:
+            return call_pieces(e, lambda a: pieces_ok(a, ok)) is not None
         return e.kind == "var" and e.name in ok
 
     while True:                                 # drop variables with a non-literal piece until nothing changes
@@ -7627,8 +7781,128 @@ def trusted_sql_vars(body, params):
     def lits(e):
         if e.kind == "str":
             return [e.val]
+        if e.kind == "ternary" and e.a is not None:
+            return lits(e.a) + lits(e.b)
+        if e.kind == "listlit":
+            return [t for i in e.items for t in lits(i)]
+        if e.kind == "maplit":
+            return [t for _, v in e.pairs for t in lits(v)]
+        if e.kind == "index":
+            r = root_var(e)
+            return [t for w in writes.get(r, []) if w for t in lits(w[1])] if r in trusted else []
+        if e.kind == "call" and call_pieces is not None:
+            return call_pieces(e, lambda a: pieces_ok(a, trusted)) or []
         return lits(e.l) + lits(e.r) if e.kind == "bin" else []
     return {n: [t for _, v in writes[n] for t in lits(v)] for n in trusted}
+
+
+SQL_LITERAL_LISTS = True    # items of a literal-only list / map count as literal SQL (Tack checks for this)
+NAMED_ARGS = True           # f(1, status: "open") for functions, methods and constructors (Tack checks)
+
+
+def sql_item_ok(e, ok):
+    """$cols[$i], $t[$i][$j], $m["k"] where the list / map was built only from literal pieces: the item is one of
+    them whatever the index (an index out of range panics), so it is literal SQL too."""
+    while e.kind == "index":
+        e = e.seq
+    return e.kind == "var" and e.name in ok
+
+
+def resolve_call(mod, e, mid, table):
+    """The function-table key of a plain call (f() or alias::f()) made in module `mid`, or None."""
+    module = getattr(e, "module", None)
+    if module is None:
+        k = e.name if not mid else f"{mid}::{e.name}"
+    elif module in table:
+        target = table[module][0]
+        k = f"{target}::{e.name}" if target else e.name
+    else:
+        return None
+    return k if k in mod.bodies else None
+
+
+def sql_call_pieces(mod, e, mid, table, arg_ok, seen=frozenset()):
+    """A call is literal SQL (postgres.md G6, pin#8) when the function returns a string built only from literals,
+    its own literal-only variables, its string parameters and other such calls, and every string argument at this
+    call is literal too. No value from outside can reach the text. The literal pieces, or None."""
+    if e.kind != "call" or e.name in BUILTINS and getattr(e, "module", None) is None:
+        return None
+    key = resolve_call(mod, e, mid, table)
+    if key is None or key in seen:
+        return None
+    lits = sql_literal_fn(mod, key, seen | {key})
+    if lits is None:
+        return None
+    params = mod.params.get(key, [])
+    out = list(lits)
+    for i, a in enumerate(e.args):
+        if i < len(params) and params[i][0] == "string" and not arg_ok(a):
+            return None
+        out += [a.val] if a.kind == "str" else []
+    return out
+
+
+def sql_literal_fn(mod, key, seen=frozenset()):
+    if key in mod.sql_lits and not seen - {key}:
+        return mod.sql_lits[key]
+    f, mid, table = mod.bodies[key]
+    res = None
+    if mod.funcs[key][1] == "string":
+        sparams = [n for t, n, r in mod.params[key] if t == "string" and not r]
+
+        def call_pieces(e, arg_ok):
+            return sql_call_pieces(mod, e, mid, table, arg_ok, seen)
+        trusted = trusted_sql_vars(f.body, [n for t, n, r in mod.params[key] if n not in sparams], sparams, call_pieces)
+        rets = []
+
+        def scan(x):
+            if isinstance(x, (list, tuple)):
+                for y in x:
+                    scan(y)
+                return
+            if not isinstance(x, Node) or x.kind == "closure":
+                return
+            if x.kind == "return":
+                rets.append(x.val)
+            for k, v in x.__dict__.items():
+                if k not in ("kind", "line", "order", "first", "kills"):
+                    scan(v)
+        scan(f.body)
+
+        def ok(e):
+            if e is None:
+                return False
+            if e.kind == "str":
+                return True
+            if e.kind == "bin" and e.op == ".":
+                return ok(e.l) and ok(e.r)
+            if e.kind == "var":
+                return e.name in trusted
+            if e.kind == "index":
+                return sql_item_ok(e, trusted)
+            if e.kind == "ternary" and e.a is not None:
+                return ok(e.a) and ok(e.b)
+            return call_pieces(e, ok) is not None
+
+        def pieces(e):
+            if e.kind == "str":
+                return [e.val]
+            if e.kind == "bin":
+                return pieces(e.l) + pieces(e.r)
+            if e.kind == "var":
+                return trusted.get(e.name, [])
+            if e.kind == "index":
+                while e.kind == "index":
+                    e = e.seq
+                return trusted.get(e.name, []) if e.kind == "var" else []
+            if e.kind == "ternary" and e.a is not None:
+                return pieces(e.a) + pieces(e.b)
+            return call_pieces(e, ok) or []
+        if rets and all(ok(r) for r in rets):
+            res = [t for r in rets for t in pieces(r)]
+    if not seen - {key}:
+        mod.sql_lits[key] = res
+    return res
 
 
 SQLITE_SETUP = ("Pin sets every SQLite connection up the same way (WAL, foreign_keys ON, 5 s busy timeout); "
@@ -7717,6 +7991,7 @@ def link(ir, out):
 SUBCOMMANDS = ("run", "build", "check", "get", "version", "-v", "--version", "help", "-h", "--help")
 
 
+@deep
 def cli(argv, default_run=False):
     """default_run: the `pin` command runs `pin FILE.pn` like `python file.py`; plain `pinac.py FILE.pn`
     keeps its old meaning (compile only), which the tests rely on."""

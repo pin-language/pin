@@ -1,0 +1,16 @@
+class Project {
+    public function __construct(public string $name, public string $status = "open", public int $budget = 0) {}
+    public function rename(string $to, bool $loud = false): string { return $loud ? strtoupper($to) : $to; }
+}
+function create(string $name, ?string $notes = null, ?string $status = null, ?int $budget = null): string {
+    return $name . "|" . ($notes ?? "-") . "|" . ($status ?? "default") . "|" . strval($budget ?? -1);
+}
+function bump(int &$n, int $by = 1): void { $n += $by; }
+echo create("a", status: "closed"), "\n";
+echo create("b", budget: 500, notes: "n"), "\n";
+echo create(name: "c"), "\n";
+$p = new Project("x", budget: 9);
+echo $p->status, " ", $p->budget, " ", $p->rename(loud: true, to: "y"), "\n";
+$k = 1;
+bump(by: 5, n: &$k);
+echo $k, "\n";
