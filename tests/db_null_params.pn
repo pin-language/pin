@@ -1,0 +1,18 @@
+// Values for ? placeholders may be null: list<?string> / list<?int> / list<?float>, or null in a literal.
+$db = db_open(":memory:");
+db_exec($db, "CREATE TABLE t (a TEXT, b INTEGER, c REAL)", []);
+?string $none = null;
+?string $hi = "hi";
+db_exec($db, "INSERT INTO t (a) VALUES (?)", [$none]);
+db_exec($db, "INSERT INTO t (a) VALUES (?)", [$hi]);
+db_exec($db, "INSERT INTO t (a, b) VALUES (?, ?)", ["s", null]);
+?int $n = null;
+?int $seven = 7;
+db_exec($db, "INSERT INTO t (b) VALUES (?)", [$n]);
+db_exec($db, "INSERT INTO t (b) VALUES (?)", [$seven]);
+list<?float> $fs = [1.5, null];
+db_exec($db, "INSERT INTO t (c, b) VALUES (?, ?)", $fs);
+echo db_json($db, "SELECT a, b, c FROM t", []), "\n";
+echo db_json($db, "SELECT count(*) AS n FROM t WHERE a IS ?", [$none]), "\n";
+$rows = db_query($db, "SELECT a FROM t WHERE a = ? OR a = ?", [$hi, "s"]);
+while (db_next($rows)) { echo db_string($rows, "a"), "\n"; }

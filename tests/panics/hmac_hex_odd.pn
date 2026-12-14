@@ -1,0 +1,1 @@
+echo hash_hmac_hex("sha256", "x", "abc"), "\n";

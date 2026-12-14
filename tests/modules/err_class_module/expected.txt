@@ -1,0 +1,1 @@
+main.pn:2: error: class Thing is not exported. Write `export class Thing` in Thing.pn to use it in other files

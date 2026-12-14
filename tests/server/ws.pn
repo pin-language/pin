@@ -1,0 +1,45 @@
+// WebSocket (design/websocket.md): an echo, and a chat room where a second task forwards the Hub's messages.
+function pump(string $room): int {
+    $sub = hub_subscribe("room:" . $room);
+    $sent = 0;
+    try { ws_send("joined"); } catch ($e) { return $sent; }
+    while (true) {
+        $m = try hub_next($sub, 1000) catch ($e) {
+            if ($e->code == 504) { continue; }
+            return $sent;                               // the client left (499): stop
+        };
+        try { ws_send($m); } catch ($e) { return $sent; }
+        $sent++;
+    }
+    return $sent;
+}
+
+function handle(string $method, string $path, string $body): string throws {
+    $route = url_path($path);
+    if ($route == "/echo") {
+        try ws_start();
+        while (true) {
+            $m = try ws_receive(3000) catch ($e) { return ""; };
+            if ($m == "bye") { return ""; }
+            try ws_send("echo: " . $m . " (" . strval(mb_strlen($m)) . ")");
+        }
+    }
+    if ($route == "/chat") {
+        $room = query_param($path, "room");
+        try ws_start();
+        $t = go pump($room);
+        while (true) {
+            $m = try ws_receive(60000) catch ($e) { break; };
+            hub_publish("room:" . $room, $m);
+        }
+        $n = await $t;
+        return "";
+    }
+    if ($route == "/plain") {
+        try ws_start();                                 // a plain GET: fails with 400, which becomes the answer
+        return "";
+    }
+    return "{\"ok\":true}";
+}
+
+serve(8131, "handle");

@@ -1,0 +1,1 @@
+panic: hash_hmac_hex(): the key must be hex

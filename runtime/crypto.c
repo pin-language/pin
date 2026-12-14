@@ -255,6 +255,35 @@ Str *pn_hash_hmac_sha256(Str *data, Str *key) {
     return hex_of(d, 32);
 }
 
+// HMAC-SHA256 with a key given as hex (the output of another hash_hmac): chained keys, as AWS Signature V4 needs,
+// without a string ever holding raw bytes (strings are UTF-8, strings.md ST1). A key that is not hex panics.
+Str *pn_hash_hmac_hex(Str *data, Str *hexkey) {
+    if (hexkey->len % 2 != 0 || hexkey->len > 2048) {
+        fflush(stdout);
+        fprintf(stderr, "panic: hash_hmac_hex(): the key must be hex, an even number of 0-9 a-f characters (at most 2048)\n");
+        die();
+    }
+    uint8_t key[1024];
+    for (int64_t i = 0; i < hexkey->len; i += 2) {
+        int v = 0;
+        for (int k = 0; k < 2; k++) {
+            char ch = hexkey->data[i + k];
+            int x = ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1;
+            if (x < 0) {
+                fflush(stdout);
+                fprintf(stderr, "panic: hash_hmac_hex(): the key must be hex (0-9, a-f)\n");
+                die();
+            }
+            v = v * 16 + x;
+        }
+        key[i / 2] = (uint8_t)v;
+    }
+    Hmac m; uint8_t d[32];
+    hmac_init(&m, key, (size_t)(hexkey->len / 2));
+    hmac_once(&m, (const uint8_t *)data->data, (size_t)data->len, d);
+    return hex_of(d, 32);
+}
+
 // Compares in time that depends only on the lengths, so a client cannot guess a token byte by byte.
 int64_t pn_hash_equals(Str *known, Str *user) {
     if (known->len != user->len) return 0;

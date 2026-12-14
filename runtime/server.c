@@ -22,6 +22,12 @@ typedef struct Conn {
     struct Conn *next_done; // requests that ended later, waiting to be answered by the worker loop
     int streaming;          // sse_start() was called: the handler writes the body itself, then the connection closes
     int ep;                 // the worker's poll set (sse_send needs it when the client reads slowly)
+    // WebSocket (streaming == 2 after ws_start()): the handler's task waiting in ws_receive(), the message being
+    // put together from fragments, and whether a close frame went out
+    struct Task *ws_waiter;
+    char *ws_msg; size_t ws_msg_len, ws_msg_cap;
+    int ws_msg_op, ws_closed;
+    size_t in_used;         // while handle_input starts a handler: bytes of c->in that belong to that request
 } Conn;
 
 static __thread Conn *done_conns;
@@ -33,6 +39,8 @@ static __thread Conn *done_conns;
 // most PN_MAX_CONNS connections are open at once. A handler that is still working (waiting) is not timed out.
 static int64_t read_timeout_ms = 15000, idle_timeout_ms = 60000, write_timeout_ms = 30000, max_conns = 10000;
 static int64_t open_conns;          // all workers (atomic)
+static __thread int64_t my_conns;   // this worker's open connections
+static int64_t serve_nthreads = 1;  // workers serve() started
 
 static int64_t env_ms(const char *name, int64_t dflt) {
     const char *v = getenv(name);
@@ -93,7 +101,7 @@ int64_t pn_request_has_header(Str *name) {
 }
 
 static int is_token_char(unsigned char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || strchr("!#$%&'*+-.^_`|~", c);
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || (c && strchr("!#$%&'*+-.^_`|~", c));   // c != 0: strchr finds the NUL
 }
 
 // Add a response header. A name or value that could break the header block (CR, LF and other control bytes:
@@ -146,6 +154,7 @@ static const char *reason(int64_t s) {
     case 451: return "Unavailable For Legal Reasons";
     case 500: return "Internal Server Error"; case 501: return "Not Implemented"; case 502: return "Bad Gateway";
     case 503: return "Service Unavailable"; case 504: return "Gateway Timeout";
+    case 505: return "HTTP Version Not Supported";
     default: return "Status";              // unusual codes: the number is what clients read
     }
 }
@@ -279,6 +288,7 @@ static void request_done(Task *t) {
     Req *r = t->req;
     Conn *c = ra->c;
     if (c->streaming) {
+        if (c->streaming == 2 && !c->ws_closed && !c->orphan) out_add(c, "\x88\x02\x03\xe8", 4);   // close 1000
         c->close_after = 1;                     // the handler wrote the body; the end of the stream is a close
     } else if (!c->orphan) {
         int64_t st = r->timed_out ? 504 : r->status;
@@ -345,6 +355,35 @@ static void refuse(Conn *c, int status) {
     c->in_len = 0;
 }
 
+// The request line and header lines must be exactly what RFC 9112 allows, or the request is refused before
+// anything reads it: a proxy in front of Pin that parses a sloppy request differently (a space before the
+// colon, a bare LF or CR, a folded line, a NUL) is how request smuggling works (Go net/http, Rust hyper and
+// Node have all had such bugs). 0 = fine, else the status to answer with.
+static int head_bad(const char *buf, const char *line_end, const char *sp1, const char *sp2, const char *hend) {
+    if (sp1 == buf) return 400;
+    for (const char *q = buf; q < sp1; q++) if (!is_token_char((unsigned char)*q)) return 400;
+    if (sp2 == sp1 + 1) return 400;
+    for (const char *q = sp1 + 1; q < sp2; q++) if ((unsigned char)*q <= 0x20 || *q == 0x7f) return 400;
+    const char *v = sp2 + 1;
+    if (line_end - v != 8 || memcmp(v, "HTTP/", 5) != 0 || v[6] != '.' || v[5] < '0' || v[5] > '9'
+        || v[7] < '0' || v[7] > '9') return 400;
+    if (v[5] != '1' || (v[7] != '0' && v[7] != '1')) return 505;
+    int hosts = 0;
+    for (const char *p = line_end + 2; p < hend;) {
+        const char *e = memmem(p, (size_t)(hend + 2 - p), "\r\n", 2);
+        const char *colon = p;
+        while (colon < e && is_token_char((unsigned char)*colon)) colon++;
+        if (colon == p || colon == e || *colon != ':') return 400;     // no name, a space before ':', a fold
+        for (const char *q = colon + 1; q < e; q++) {
+            unsigned char ch = (unsigned char)*q;
+            if ((ch < 0x20 && ch != '\t') || ch == 0x7f) return 400;  // bare CR or LF, NUL, other controls
+        }
+        if (colon - p == 4 && strncasecmp(p, "host", 4) == 0 && ++hosts > 1) return 400;
+        p = e + 2;
+    }
+    return 0;
+}
+
 // Parse and answer the complete requests in the input buffer, one at a time. -1 = close the connection.
 static int handle_input(Conn *c) {
     size_t off = 0;
@@ -362,6 +401,8 @@ static int handle_input(Conn *c) {
         char *sp1 = memchr(buf, ' ', (size_t)(line_end - buf));
         char *sp2 = sp1 ? memchr(sp1 + 1, ' ', (size_t)(line_end - sp1 - 1)) : NULL;
         if (!sp2) { refuse(c, 400); c->parsing = 0; return 0; }
+        int hb = head_bad(buf, line_end, sp1, sp2, hend);
+        if (hb) { refuse(c, hb); c->parsing = 0; return 0; }
         int http10 = (line_end - sp2 - 1 == 8) && memcmp(sp2 + 1, "HTTP/1.0", 8) == 0;
         int keep = !http10;
         int64_t clen = 0;
@@ -397,10 +438,13 @@ static int handle_input(Conn *c) {
         if (!utf8_valid(buf, sp2 - buf) || !utf8_valid(hend + 4, clen)) {   // strings are UTF-8 (strings.md ST1)
             refuse(c, 400); c->parsing = 0; return 0;
         }
+        c->in_used = off + hlen + (size_t)clen;
         start_request(c, buf, sp1, sp2, line_end + 2, hend, hend + 4, clen, keep);
         off += hlen + (size_t)clen;
+        if (!c->in_used) off = 0;                    // ws_start() already removed the request from c->in
     }
     if (off) { memmove(c->in, c->in + off, c->in_len - off); c->in_len -= off; }
+    c->in_used = 0;
     c->parsing = 0;
     return 0;
 }
@@ -460,6 +504,7 @@ static void *sse_write(int64_t id, Str *data, int comment) {
     Conn *c = sse_conn(&err);
     if (!c) return err;
     if (!c->streaming) panic_msg("call sse_start() before sending events");
+    if (c->streaming == 2) panic_msg("sse_send(): this request is a WebSocket (use ws_send)");
     char buf[32];
     if (id >= 0) { int n = snprintf(buf, sizeof buf, "id: %lld\n", (long long)id); out_add(c, buf, (size_t)n); }
     const char *p = data->data, *e = data->data + data->len;
@@ -479,6 +524,255 @@ static void *sse_write(int64_t id, Str *data, int comment) {
 void *pn_sse_send(Str *data) { return sse_write(-1, data, 0); }
 void *pn_sse_send_id(int64_t id, Str *data) { return sse_write(id < 0 ? 0 : id, data, 0); }
 void *pn_sse_comment(Str *text) { return sse_write(-1, text, 1); }
+
+// ---------------------------------------------------------------- WebSocket (RFC 6455), text messages only
+// ws_start() answers the upgrade (101); then the handler's task reads messages with ws_receive($ms) and any task of
+// the request writes with ws_send($text). Strings are UTF-8 (ST1), so a binary message closes the socket (1003)
+// and a text message that is not UTF-8 too (1007). A message is at most 1 MB (1009). Pings get their pong.
+
+static uint32_t sha1_rol(uint32_t x, int n) { return (x << n) | (x >> (32 - n)); }
+
+// SHA-1 of a short input (the handshake key + GUID only: SHA-1 is not used for anything secret here)
+static void sha1(const unsigned char *msg, size_t len, unsigned char out[20]) {
+    uint32_t h[5] = {0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0};
+    unsigned char block[64];
+    size_t total = ((len + 8) / 64 + 1) * 64;
+    for (size_t off = 0; off < total; off += 64) {
+        for (size_t i = 0; i < 64; i++) {
+            size_t k = off + i;
+            block[i] = k < len ? msg[k] : k == len ? 0x80 : 0;
+        }
+        if (off + 64 == total) {
+            uint64_t bits = (uint64_t)len * 8;
+            for (int i = 0; i < 8; i++) block[63 - i] = (unsigned char)(bits >> (8 * i));
+        }
+        uint32_t w[80];
+        for (int i = 0; i < 16; i++) w[i] = (uint32_t)block[4 * i] << 24 | (uint32_t)block[4 * i + 1] << 16 | (uint32_t)block[4 * i + 2] << 8 | block[4 * i + 3];
+        for (int i = 16; i < 80; i++) w[i] = sha1_rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+        for (int i = 0; i < 80; i++) {
+            uint32_t f, k;
+            if (i < 20) { f = (b & c) | (~b & d); k = 0x5A827999; }
+            else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDC; }
+            else { f = b ^ c ^ d; k = 0xCA62C1D6; }
+            uint32_t t = sha1_rol(a, 5) + f + e + k + w[i];
+            e = d; d = c; c = sha1_rol(b, 30); b = a; a = t;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+    }
+    for (int i = 0; i < 5; i++) for (int j = 0; j < 4; j++) out[4 * i + j] = (unsigned char)(h[i] >> (24 - 8 * j));
+}
+
+static Conn *ws_conn(PinError **err, int started) {
+    Conn *c = cur_req ? cur_req->conn : NULL;
+    if (!c) panic_msg("ws_*() only works inside a serve() handler");
+    if (started && c->streaming != 2) panic_msg("call ws_start() first");
+    if (c->orphan || cur_req->cancelled || c->ws_closed) {
+        *err = make_error(cur_req->timed_out ? 504 : 499, "the client closed the WebSocket");
+        return NULL;
+    }
+    return c;
+}
+
+// The client is gone or broke the rules: every task of the request stops waiting (as when a client leaves).
+static void ws_end_request(void) {
+    cur_req->cancelled = 1;
+    for (Task *t = cur_req->tasks; t; t = t->req_next) if (t != cur_task) wake_waiting(t);
+}
+
+static void ws_frame_out(Conn *c, int op, const char *p, size_t n) {
+    unsigned char h[10];
+    size_t hn = 2;
+    h[0] = (unsigned char)(0x80 | op);
+    if (n < 126) h[1] = (unsigned char)n;
+    else if (n < 65536) { h[1] = 126; h[2] = (unsigned char)(n >> 8); h[3] = (unsigned char)n; hn = 4; }
+    else { h[1] = 127; for (int i = 0; i < 8; i++) h[2 + i] = (unsigned char)((uint64_t)n >> (56 - 8 * i)); hn = 10; }
+    out_add(c, (const char *)h, hn);
+    if (n) out_add(c, p, n);
+}
+
+// Close with `code`, end the request's waits, and return an error for the handler.
+static PinError *ws_fail(Conn *c, int code, int64_t err_code, const char *why) {
+    if (!c->ws_closed) {
+        char b[2] = {(char)(code >> 8), (char)(code & 0xff)};
+        ws_frame_out(c, 8, b, 2);
+        c->ws_closed = 1;
+        flush_out(c);
+    }
+    ws_end_request();
+    return make_error(err_code, why);
+}
+
+// A request header's value (copied out of the request; NULL if absent)
+static Str *ws_header(const char *name) {
+    Str *n = str_from(name, (int64_t)strlen(name));
+    Str *v = find_header(n);
+    pn_str_free(n);
+    return v;
+}
+
+static int ws_has_token(Str *v, const char *tok) {        // "keep-alive, Upgrade" contains "upgrade"
+    if (!v) return 0;
+    size_t tl = strlen(tok);
+    for (const char *p = v->data, *e = v->data + v->len; p < e;) {
+        while (p < e && (*p == ' ' || *p == ',' || *p == '\t')) p++;
+        const char *q = p;
+        while (q < e && *q != ',') q++;
+        const char *qe = q;
+        while (qe > p && (qe[-1] == ' ' || qe[-1] == '\t')) qe--;
+        if ((size_t)(qe - p) == tl && strncasecmp(p, tok, tl) == 0) return 1;
+        p = q;
+    }
+    return 0;
+}
+
+static void ws_take(Conn *c, size_t n);
+
+void *pn_ws_start(void) {
+    PinError *err = NULL;
+    Conn *c = ws_conn(&err, 0);
+    if (!c) return err;
+    if (c->streaming) panic_msg("ws_start(): the response has already started");
+    Str *up = ws_header("Upgrade"), *conn = ws_header("Connection"), *ver = ws_header("Sec-WebSocket-Version"),
+        *key = ws_header("Sec-WebSocket-Key");
+    int ok = ws_has_token(up, "websocket") && ws_has_token(conn, "upgrade") && ver && ver->len == 2
+             && memcmp(ver->data, "13", 2) == 0 && key && key->len == 24 && key->data[22] == '=' && key->data[23] == '=';
+    for (int i = 0; ok && i < 22; i++) {
+        char ch = key->data[i];
+        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '+' || ch == '/')) ok = 0;
+    }
+    char accept_in[60 + 1];
+    if (ok) { memcpy(accept_in, key->data, 24); memcpy(accept_in + 24, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", 36); }
+    pn_str_free(up); pn_str_free(conn); pn_str_free(ver); pn_str_free(key);
+    if (!ok) return make_error(400, "ws_start(): not a WebSocket upgrade request (Upgrade: websocket, Connection: Upgrade, Sec-WebSocket-Version: 13 and a Sec-WebSocket-Key)");
+    unsigned char dg[20];
+    sha1((const unsigned char *)accept_in, 60, dg);
+    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    char acc[29];
+    for (int i = 0, o = 0; i < 21; i += 3) {
+        uint32_t v = (uint32_t)dg[i] << 16 | (i + 1 < 20 ? (uint32_t)dg[i + 1] << 8 : 0) | (i + 2 < 20 ? dg[i + 2] : 0);
+        acc[o++] = b64[v >> 18 & 63]; acc[o++] = b64[v >> 12 & 63];
+        acc[o++] = i + 1 < 20 ? b64[v >> 6 & 63] : '=';
+        acc[o++] = i + 2 < 20 ? b64[v & 63] : '=';
+    }
+    acc[28] = 0;
+    char head[200];
+    int n = snprintf(head, sizeof head, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                     "Sec-WebSocket-Accept: %s\r\n", acc);
+    out_add(c, head, (size_t)n);
+    if (cur_req->resp_hdr_len) out_add(c, cur_req->resp_hdr, cur_req->resp_hdr_len);
+    out_add(c, "\r\n", 2);
+    c->streaming = 2;
+    if (c->in_used) { ws_take(c, c->in_used); c->in_used = 0; }   // the upgrade request itself: what follows are frames
+    dl_unlink(cur_req);                         // a WebSocket lives longer than a request deadline
+    cur_req->deadline = 0;
+    return sse_flush(c);
+}
+
+// One frame at the start of c->in: 1 = complete (unmasked in place), 0 = more bytes needed, <0 = -close code
+static int ws_parse(Conn *c, int *fin, int *op, char **payload, size_t *plen, size_t *used) {
+    unsigned char *b = (unsigned char *)c->in;
+    size_t n = c->in_len;
+    if (n < 2) return 0;
+    if (b[0] & 0x70) return -1002;                                   // no extensions were agreed
+    if (!(b[1] & 0x80)) return -1002;                                // a client must mask its frames
+    *fin = b[0] >> 7; *op = b[0] & 15;
+    uint64_t len = b[1] & 127;
+    size_t h = 2;
+    if (len == 126) { if (n < 4) return 0; len = (uint64_t)b[2] << 8 | b[3]; h = 4; }
+    else if (len == 127) {
+        if (n < 10) return 0;
+        len = 0;
+        for (int i = 0; i < 8; i++) len = len << 8 | b[2 + i];
+        h = 10;
+    }
+    if (*op >= 8 && (len > 125 || !*fin)) return -1002;              // control frames are short and whole
+    if (len > ((uint64_t)1 << 20)) return -1009;
+    if (n < h + 4 + len) return 0;
+    unsigned char *mask = b + h, *p = b + h + 4;
+    for (uint64_t i = 0; i < len; i++) p[i] ^= mask[i & 3];
+    *payload = (char *)p; *plen = (size_t)len; *used = h + 4 + (size_t)len;
+    return 1;
+}
+
+static void ws_take(Conn *c, size_t n) { memmove(c->in, c->in + n, c->in_len - n); c->in_len -= n; }
+
+StrOrError pn_ws_receive(int64_t ms) {
+    StrOrError r = {NULL, NULL};
+    Conn *c = ws_conn(&r.err, 1);
+    if (!c) return r;
+    if (cur_task != cur_req->root) panic_msg("ws_receive(): only the handler's own task reads the WebSocket (other tasks may ws_send)");
+    int64_t deadline = now_ms() + (ms > 0 ? ms : 0);
+    for (;;) {
+        while (c->in_len) {
+            int fin, op; char *pl; size_t plen, used;
+            int k = ws_parse(c, &fin, &op, &pl, &plen, &used);
+            if (k == 0) break;
+            if (k < 0) {
+                r.err = ws_fail(c, -k, k == -1009 ? 413 : 400, k == -1009 ? "ws_receive(): a message larger than 1 MB" : "ws_receive(): the client broke the WebSocket protocol");
+                return r;
+            }
+            if (op == 9) { ws_frame_out(c, 10, pl, plen); ws_take(c, used); continue; }            // ping: pong
+            if (op == 10) { ws_take(c, used); continue; }
+            if (op == 8) {                                                                         // close
+                if (!c->ws_closed) { ws_frame_out(c, 8, pl, plen >= 2 ? 2 : 0); c->ws_closed = 1; flush_out(c); }
+                ws_take(c, used);
+                ws_end_request();
+                r.err = make_error(499, "the client closed the WebSocket");
+                return r;
+            }
+            if (op == 2 || (op == 0 && c->ws_msg_op == 2)) { r.err = ws_fail(c, 1003, 415, "ws_receive(): a binary message (Pin takes text messages only)"); return r; }
+            if ((op == 0 && !c->ws_msg_op) || (op == 1 && c->ws_msg_op) || (op != 0 && op != 1)) {
+                r.err = ws_fail(c, 1002, 400, "ws_receive(): the client broke the WebSocket protocol"); return r;
+            }
+            if (op == 1) c->ws_msg_op = 1;
+            if (c->ws_msg_len + plen > ((size_t)1 << 20)) { r.err = ws_fail(c, 1009, 413, "ws_receive(): a message larger than 1 MB"); return r; }
+            if (c->ws_msg_len + plen > c->ws_msg_cap) {
+                size_t cap = c->ws_msg_cap ? c->ws_msg_cap : 1024;
+                while (cap < c->ws_msg_len + plen) cap *= 2;
+                char *p = realloc(c->ws_msg, cap);
+                if (!p) oom();
+                c->ws_msg = p; c->ws_msg_cap = cap;
+            }
+            if (plen) memcpy(c->ws_msg + c->ws_msg_len, pl, plen);
+            c->ws_msg_len += plen;
+            ws_take(c, used);
+            if (fin) {
+                c->ws_msg_op = 0;
+                size_t ml = c->ws_msg_len;
+                c->ws_msg_len = 0;
+                if (!utf8_valid(c->ws_msg ? c->ws_msg : "", (int64_t)ml)) { r.err = ws_fail(c, 1007, 400, "ws_receive(): a text message that is not UTF-8"); return r; }
+                r.value = str_from(c->ws_msg ? c->ws_msg : "", (int64_t)ml);
+                PinError *fe = c->out_len ? sse_flush(c) : NULL;    // pongs queued above
+                if (fe) { pn_str_free(r.value); r.value = NULL; r.err = fe; }
+                return r;
+            }
+        }
+        if (c->out_len && (r.err = sse_flush(c))) return r;
+        if (now_ms() >= deadline) { r.err = make_error(504, "ws_receive(): no message in time"); return r; }
+        c->ws_waiter = cur_task;
+        cur_task->wake_at = deadline;
+        heap_push(cur_task);
+        cur_task->state = T_WAITING;
+        leave_task(0);
+        heap_remove(cur_task);
+        c->ws_waiter = NULL;
+        if (cur_req->panicked) die();
+        if (c->orphan || cur_req->cancelled) {
+            r.err = make_error(cur_req->timed_out ? 504 : 499, "the client closed the WebSocket");
+            return r;
+        }
+    }
+}
+
+void *pn_ws_send(Str *text) {
+    PinError *err = NULL;
+    Conn *c = ws_conn(&err, 1);
+    if (!c) return err;
+    ws_frame_out(c, 1, text->data, (size_t)text->len);
+    return sse_flush(c);
+}
 
 // ---------------------------------------------------------------- event polling
 // One small interface over epoll (Linux) and kqueue (macOS). An event with c == NULL is the listener.
@@ -605,8 +899,9 @@ static void say_and_close(int fd, int status) {
 }
 
 static void conn_free(Conn *c) {
-    free(c->in); free(c->out); free(c);
+    free(c->in); free(c->out); free(c->ws_msg); free(c);
     __atomic_sub_fetch(&open_conns, 1, __ATOMIC_RELAXED);
+    my_conns--;
 }
 
 // Close a connection. If its request is still being handled, the Conn stays until the request ends.
@@ -682,7 +977,14 @@ static void *worker(void *arg) {
             if (c == wake) { hub_drain(); continue; }
             if (c && c->kind == 1) { fd_fired((FdWait *)c); continue; }   // a task's socket or pipe
             if (!c) {                                         // new connections
-                for (;;) {
+                for (int got = 0;; got++) {
+                    // macOS (one listener shared by all workers): after the first, keep accepting only while this
+                    // worker holds no more than its share. A connection stays on the worker that accepted it, and
+                    // the greedy loop let one worker take most of a burst (64 at once: 22, 17, 14, 4, 3, 3, 1, 0).
+                    // Linux: SO_REUSEPORT listeners, the kernel spreads them; each worker takes all of its own.
+                    if (got > 0 && shared_listener >= 0 && serve_nthreads > 1 &&
+                        my_conns * serve_nthreads > __atomic_load_n(&open_conns, __ATOMIC_RELAXED) + serve_nthreads)
+                        break;
                     int fd = accept_conn(lfd);
                     if (fd < 0) break;
                     if (__atomic_add_fetch(&open_conns, 1, __ATOMIC_RELAXED) > max_conns) {
@@ -690,6 +992,7 @@ static void *worker(void *arg) {
                         say_and_close(fd, 503);               // too many open: refuse instead of running out
                         continue;
                     }
+                    my_conns++;
                     int one = 1;
                     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
                     Conn *nc = calloc(1, sizeof(Conn));
@@ -726,6 +1029,11 @@ static void *worker(void *arg) {
                     if (errno != EAGAIN && errno != EWOULDBLOCK) dead = 1;
                     break;
                 }
+            }
+            if (!dead && c->streaming == 2 && c->in_len > ((size_t)4 << 20)) dead = 1;   // a client that never stops
+            if (!dead && c->ws_waiter && c->in_len) {          // a WebSocket handler waits for these bytes
+                Task *t = c->ws_waiter;
+                if (t->state == T_WAITING) { heap_remove(t); make_ready(t); }
             }
             if (dead) { conn_close(ep, c, 0); continue; }
             conn_progress(ep, c, now);
@@ -781,6 +1089,7 @@ void pn_serve(int64_t port, Handler handler) {
     write_timeout_ms = env_ms("PN_WRITE_TIMEOUT_MS", write_timeout_ms);
     max_conns = env_ms("PN_MAX_CONNS", max_conns);
     int threads = serve_threads();
+    serve_nthreads = threads;
 #ifdef __APPLE__
     shared_listener = open_listener(listen_port);
 #endif

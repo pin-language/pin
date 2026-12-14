@@ -1,0 +1,15 @@
+// smtp_send() against the fake SMTP server in run_tests.py (port from argv is not available: fixed 8125).
+$msg = "From: a@example.com\nTo: b@example.com\nSubject: hi\n\nline one\n.starts with a dot\n.\nlast";
+try smtp_send("127.0.0.1:8125", "a@example.com", ["b@example.com", "c@example.com"], $msg, 5000);
+echo "sent\n";
+function code(string $server, string $from, list<string> $to): string {
+    try { smtp_send($server, $from, $to, "x", 2000); } catch ($e) { return strval($e->code); }
+    return "sent";
+}
+echo code("127.0.0.1:8125", "bad@example.com", ["b@example.com"]), "\n";      // the fake server refuses this sender
+echo code("127.0.0.1:8125", "a@example.com>\r\nRCPT TO:<x@y.z", ["b@example.com"]), "\n";
+echo code("127.0.0.1:8125", "a@example.com", ["b@example.com", "no spaces@x.y"]), "\n";
+echo code("127.0.0.1:8125", "a@example.com", []), "\n";
+echo code("127.0.0.1", "a@example.com", ["b@example.com"]), "\n";
+echo code("0x7f.1:8125", "a@example.com", ["b@example.com"]), "\n";
+echo code("127.0.0.1:1", "a@example.com", ["b@example.com"]), "\n";             // nothing listens

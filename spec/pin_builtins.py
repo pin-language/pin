@@ -153,8 +153,11 @@ f("date", N, "date(string $format, int $timestamp = time()): string", "A time as
   ["Letters: `d D j l N S w z F m M n t L Y y a A g G h H i s v u e T P p O Z U c r`; `\\` before a letter keeps it "
    "as it is. Anything else is copied.",
    "Always UTC: Pin has no time zones yet (`T` is `UTC`, `P` is `+00:00`). For an API, `date(\"c\")` (ISO 8601) "
-   "or plain `time()` numbers are the usual choice."],
-  php="Like `date()` with `date.timezone=UTC`.")
+   "or plain `time()` numbers are the usual choice.",
+   "A timestamp whose year does not fit in 32 bits (beyond about the year 2,147,483,647 either way) **panics**; "
+   "a value from a request can reach it, so check the range first if it comes from outside."],
+  php="Like `date()` with `date.timezone=UTC`, except for those huge timestamps: PHP prints their year "
+      "(`date(\"Y\", PHP_INT_MAX)` is 292277026596), Pin panics.")
 f("str_pad", S, "str_pad(string $s, int $length, string $pad = \" \", int $type = STR_PAD_RIGHT): string",
   "Pad a string to `$length` bytes.",
   r'''echo "[", str_pad("7", 3, "0", STR_PAD_LEFT), "] [", str_pad("ab", 6), "] [", str_pad("ab", 6, "-", STR_PAD_BOTH), "]\n";''',
@@ -585,7 +588,10 @@ serve(8080, "handle");''',
    "One thread per CPU core (`PN_THREADS=n` to change), keep-alive and pipelining. A panic in the handler "
    "answers 500 and the server keeps running.",
    "Speaks HTTP/1.1 without TLS, by design: put a reverse proxy (Caddy, nginx, a load balancer) in front for "
-   "https. It has request/response headers, timeouts and connection limits (see the language guide)."], run=False)
+   "https. It has request/response headers, timeouts and connection limits (see the language guide).",
+   "A request whose request line or headers are not exactly what RFC 9112 allows (a space before `:`, a bare CR "
+   "or LF, a folded line, a control byte, two `Host` headers) is refused with 400 before the handler runs, so a "
+   "proxy in front cannot read it differently (request smuggling). `Transfer-Encoding` gets 501, HTTP/2.0 505."], run=False)
 f("http_status", H, "http_status(int $code): void", "Set the status code of the current response (default 200).",
   r'''function handle(string $method, string $path, string $body): string {
     http_status(404);
@@ -699,6 +705,8 @@ echo db_exec($db, "INSERT INTO items (name, qty) VALUES (?, ?)", ["tea", "5"]), 
   ["The SQL must be a string literal in your code; every value goes in a `?` placeholder and in the list "
    "(`list<string>`, `list<int>` or `list<float>`). SQL built from variables does not compile, so a client "
    "cannot inject SQL.",
+   "A value may be null — `[$name, null]`, a `?string` / `?int` / `?float` variable, or a `list<?string>` — and is "
+   "then SQL NULL (on SQLite and PostgreSQL alike).",
    "Returns -1 when a constraint (UNIQUE, NOT NULL, CHECK, FOREIGN KEY) refuses the change — `db_error($db)` "
    "says which. Any other error (bad SQL, wrong number of values) is a bug and panics.",
    'One statement per call. Numbers can be passed as strings: SQLite stores `"2"` in an INTEGER column as 2, '
@@ -947,6 +955,66 @@ f("sse_comment", H, "sse_comment(string $text): void throws",
 }
 serve(8080, "handle");''', run=False)
 
+f("ws_start", H, "ws_start(): void throws",
+  "Answer a WebSocket upgrade (101); from here on the request is a WebSocket until the handler returns.",
+  r'''function handle(string $method, string $path, string $body): string throws {
+    try ws_start();
+    while (true) {
+        $m = try ws_receive(60000) catch ($e) { return ""; };   // 499: the client left; 504: nothing in 60 s
+        try ws_send("you said: " . $m);
+    }
+    return "";
+}
+serve(8080, "handle");''',
+  ["Fails with 400 when the request is not an upgrade (`Upgrade: websocket`, `Connection: Upgrade`, version 13, "
+   "a key). Response headers added before it go out with the 101.",
+   "A request deadline (`request_deadline()`) no longer applies once the socket is open. When the handler "
+   "returns, the server sends a normal close (1000) and closes the connection.",
+   "Pin does not check `Origin`: a browser sends cookies with a WebSocket from any site, so a handler that "
+   "trusts a session cookie must compare `request_header(\"Origin\")` with its own site (Tack's `Route::ws` does)."],
+  run=False, php="PHP needs an extension or a separate server (Ratchet, Swoole, Laravel Reverb) for this.")
+f("ws_receive", H, "ws_receive(int $ms): string throws",
+  "The next text message from the client, waiting at most `$ms` (other tasks keep running).",
+  r'''function handle(string $method, string $path, string $body): string throws {
+    try ws_start();
+    $m = try ws_receive(5000) catch ($e) { "nothing (" . $e->code . ")"; };
+    try ws_send($m);
+    return "";
+}
+serve(8080, "handle");''',
+  ["Fails with 504 when no message came in time (the socket stays usable), 499 when the client closed or left "
+   "(every wait of the request ends then, so other tasks stop too).",
+   "Text messages only, at most 1 MB: Pin strings are UTF-8 (strings.md ST1). A binary message closes the "
+   "socket with 1003 (fails 415), text that is not UTF-8 with 1007 (400), a larger message with 1009 (413), a "
+   "broken frame with 1002 (400). Fragments are joined; pings are answered.",
+   "Only the handler's own task may call it (it panics in a `go` task); any task of the request may `ws_send()`."],
+  run=False)
+f("ws_send", H, "ws_send(string $text): void throws", "Send a text message to the client.",
+  r'''function forward(string $room): int {
+    $sub = hub_subscribe($room);
+    while (true) {
+        $m = try hub_next($sub, 30000) catch ($e) {
+            if ($e->code == 504) { continue; }
+            return 0;                                  // the client left
+        };
+        try { ws_send($m); } catch ($e) { return 0; }
+    }
+    return 0;
+}
+function handle(string $method, string $path, string $body): string throws {
+    try ws_start();
+    $t = go forward("chat");                            // Hub messages to this client
+    while (true) {
+        $m = try ws_receive(60000) catch ($e) { break; };
+        hub_publish("chat", $m);                       // this client's messages to everyone
+    }
+    $n = await $t;
+    return "";
+}
+serve(8080, "handle");''',
+  ["Fails with 499 when the client is gone, 503 when it reads so slowly that 1 MB waits to be sent."],
+  run=False)
+
 CL = "client"
 f("http_get", CL, "http_get(string $url, map<string,string> $headers, int $ms): string throws",
   "GET an http:// URL and return the body (waits without holding the thread).",
@@ -958,7 +1026,10 @@ echo $health, "\n";''',
    "502 when the connection fails, 504 when there is no answer within `$ms`.",
    "Only `http://`, by design: for an https API, call a local egress proxy (Caddy) on 127.0.0.1 that opens the "
    "https connection — see design/tls.md. An https:// URL fails with 400.",
-   "Header values with CR/LF panic. The name lookup itself still blocks the thread briefly."], run=False,
+   "Header values with CR/LF panic. The name lookup itself still blocks the thread briefly.",
+   "A host that ends in a number must be a plain IPv4 address `a.b.c.d` without leading zeros, and the port "
+   "must be digits 1-65535: `0x7f.1`, `2130706433`, `127.1` or `0177.0.0.1` fail with 400, because the system "
+   "resolver reads them as addresses a check on the text would not expect."], run=False,
   php="Instead of `file_get_contents($url)` or curl.")
 f("http_post", CL, "http_post(string $url, map<string,string> $headers, string $body, int $ms): string throws",
   "POST a body (sent as application/json) and return the response body.",
@@ -994,6 +1065,14 @@ f("read_line", CL, "read_line(): string throws",
    "is never stuck with its answer in a buffer.",
    "Waiting does not hold the thread: other tasks keep running."], run=False,
   php="Instead of `fgets(STDIN)`.")
+f("flush", CL, "flush(): void", "Send what was echoed so far to standard output now.",
+  r'''echo "working...";
+flush();
+echo " done\n";''',
+  ["Output is buffered when it does not go to a terminal (a log file, a pipe), so a long-running program — a queue "
+   "worker, a scheduler — should flush after each line it logs, or the lines appear late and are lost if it is killed.",
+   "`serve()` and `read_line()` flush by themselves."],
+  php="Like `flush()` (Pin has no output buffering functions such as `ob_start()`).")
 f("run", CL, "run(string $program, list<string> $args, int $ms): string throws",
   "Run a program and return what it printed. There is no shell: each argument reaches the program as it is.",
   r'''echo try run("echo", ["hello", "world; rm -rf /"], 2000);
@@ -1004,6 +1083,76 @@ echo try run("sh", ["-c", "exit 3"], 2000) catch ($e) { "exit code " . $e->code;
    "the program cannot be started; 504 when it runs longer than `$ms` (it is killed).",
    "The program reads nothing on stdin; output above 64 MB is cut."],
   php="Instead of `exec()` / `shell_exec()` / `proc_open()`, which go through a shell.")
+
+f("smtp_send", CL, "smtp_send(string $server, string $from, list<string> $to, string $message, int $ms): void throws",
+  "Hand one e-mail to an SMTP server (a relay next to the program): the envelope addresses and the whole message.",
+  r"""$msg = "From: app@example.com\r\nTo: ann@example.com\r\nSubject: Hello\r\n\r\nHi Ann\r\n";
+try smtp_send("127.0.0.1:1025", "app@example.com", ["ann@example.com"], $msg, 10000);""",
+  ["Plain SMTP without STARTTLS or AUTH, like the http client: send to a relay on the same machine or network "
+   "(Postfix as a smarthost, a provider's agent, Mailpit while developing) and let it do TLS and log in to the "
+   "provider (design/smtp.md).",
+   "`$message` is the whole message, headers first; line endings become CRLF and a line starting with `.` is "
+   "escaped. Addresses must be plain (`name@host`, no spaces, `<>` or quotes) or the call fails with 400 before "
+   "anything is sent.",
+   "Fails with 502 when the server refuses (its reply is in the message), 502 when it cannot connect, 504 when "
+   "it does not answer within `$ms`. At most 100 recipients and 32 MB. Waiting does not hold the thread."],
+  run=False, php="Instead of `mail()` (which hands the message to a local sendmail).")
+
+# ----------------------------------------------------------------------------------------- files
+FI = "files"
+FAILS = ("Fails with an HTTP-like code: 400 bad path (empty, a zero byte, over 4 KB), 403 not allowed, 404 not there, "
+         "409 a directory where a file was wanted or the other way round, 507 disk full.")
+f("file_get_contents", FI, "file_get_contents(string $path): string throws", "The whole text of a file.",
+  r"""try file_put_contents("hello.txt", "สวัสดี\n");
+echo try file_get_contents("hello.txt");
+echo try file_get_contents("missing.txt") catch ($e) { "error " . $e->code . "\n"; };""",
+  [FAILS, "A file that is not UTF-8 text (an image, a Latin-1 file) fails with 415: every Pin string is valid UTF-8, "
+   "and changing the bytes silently would damage the file when it is written back. A file over 64 MB fails with 413.",
+   "Relative paths start where the program was started. A path built from a request needs checking first "
+   "(no `..`, not absolute): Pin does not limit which files a program may read.",
+   "The call holds its thread while the disk answers (local disks are quick; there is no event loop for files)."],
+  php="Local paths only (use `http_get()` for URLs); fails instead of returning `false`; text files only.")
+f("file_put_contents", FI, "file_put_contents(string $path, string $data, int $flags = 0): int throws",
+  "Write a whole file (or add to its end with `FILE_APPEND`); returns the number of bytes written.",
+  r"""echo try file_put_contents("log.txt", "one\n"), "\n";
+try file_put_contents("log.txt", "two\n", FILE_APPEND);
+echo try file_get_contents("log.txt");""",
+  [FAILS, "Without `FILE_APPEND` the text is written to a temporary file next to it, which then replaces the old "
+   "file in one step: another request reading the file sees the old text or the new text, never half of it "
+   "(the new file gets default permissions, not the old file's).",
+   "The directory must exist (`mkdir()` makes it). `FILE_APPEND` is the only flag (others fail with 400)."],
+  php="No `LOCK_EX` or stream contexts; fails instead of returning `false`.")
+f("FILE_APPEND", FI, "FILE_APPEND: int", "For `file_put_contents()`: add to the end of the file instead of replacing it.",
+  r'''echo FILE_APPEND, "\n";''', kind="constant")
+f("file_exists", FI, "file_exists(string $path): bool", "Whether a file or directory is there.",
+  r"""echo file_exists("nothing-here.txt") ? "yes" : "no", "\n";""",
+  ["Symbolic links are followed (a link to nothing is `false`). A path that cannot be one (empty, a zero byte) is `false`."])
+f("is_file", FI, "is_file(string $path): bool", "Whether `$path` is a file (not a directory).",
+  r"""try file_put_contents("a.txt", "x");
+echo is_file("a.txt") ? "file" : "not a file", "\n";""")
+f("is_dir", FI, "is_dir(string $path): bool", "Whether `$path` is a directory.",
+  r"""try mkdir("uploads");
+echo is_dir("uploads") ? "dir" : "no", "\n";""")
+f("filesize", FI, "filesize(string $path): int throws", "The size of a file in bytes.",
+  r"""try file_put_contents("a.txt", "ไทย");
+echo try filesize("a.txt"), "\n";""", [FAILS], php="Fails instead of returning `false`.")
+f("unlink", FI, "unlink(string $path): void throws", "Delete a file.",
+  r"""try file_put_contents("tmp.txt", "x");
+try unlink("tmp.txt");
+echo file_exists("tmp.txt") ? "still there" : "gone", "\n";""",
+  [FAILS, "A directory fails with 409 (there is no `rmdir()` yet)."], php="Fails instead of returning `false`.")
+f("mkdir", FI, "mkdir(string $path): void throws", "Make a directory and any missing parents; one already there is fine.",
+  r"""try mkdir("storage/app/avatars");
+echo is_dir("storage/app/avatars") ? "made" : "no", "\n";""",
+  [FAILS, "A file where a directory should be fails with 409."],
+  php="Always recursive (like `mkdir($p, 0777, true)`), and not an error when the directory exists.")
+f("scandir", FI, "scandir(string $dir): list<string> throws", "The names in a directory, sorted, without `.` and `..`.",
+  r"""try mkdir("d");
+try file_put_contents("d/b.txt", "");
+try file_put_contents("d/a.txt", "");
+echo json_encode(try scandir("d")), "\n";""",
+  [FAILS, "Names are sorted by bytes. A name that is not UTF-8 is shown with U+FFFD in place of the bad bytes."],
+  php="Leaves out `.` and `..`; no sorting flag.")
 
 # ----------------------------------------------------------------------------------------- security
 SEC = "security"
@@ -1044,6 +1193,15 @@ echo strlen($sig), " ", hash_equals($sig, hash_hmac("sha256", "user=7", "server-
   ['`$algo` must be the literal `"sha256"`.',
    "Compare a signature that came from a client with `hash_equals()`, never `==`."],
   php="Same argument order as PHP: algorithm, data, key.")
+f("hash_hmac_hex", SEC, 'hash_hmac_hex(string $algo, string $data, string $hex_key): string',
+  "HMAC-SHA256 with a key given as hex (another HMAC's output): chained keys, as AWS Signature V4 derives them.",
+  r'''$k = hash_hmac("sha256", "20130524", "AWS4" . "secret");     // hex
+$k2 = hash_hmac_hex("sha256", "us-east-1", $k);                   // keyed by those 32 bytes, not by the hex text
+echo strlen($k2), " ", $k2 == hash_hmac("sha256", "us-east-1", $k) ? "same" : "different", "\n";''',
+  ['`$algo` must be the literal `"sha256"`. A key that is not hex (an even number of `0-9 a-f`) panics.',
+   "Pin strings are UTF-8, so PHP's raw output (`hash_hmac(..., true)`) cannot exist; this takes the hex form "
+   "of such a key instead."],
+  php="`hash_hmac('sha256', $data, hex2bin($hex_key))`.")
 f("hash_equals", SEC, "hash_equals(string $known, string $user): bool",
   "Compare two strings in a time that does not depend on where they differ.",
   r'''echo hash_equals("abc", "abc") ? "same" : "differ", " ", hash_equals("abc", "abd") ? "same" : "differ", "\n";''',
@@ -1084,5 +1242,5 @@ echo password_verify("correct horse", $h) ? "yes" : "no", " ", password_verify("
 CATEGORIES = [{"id": S, "title": "Strings"}, {"id": L, "title": "Lists and maps"}, {"id": N, "title": "Numbers"},
               {"id": V, "title": "Conversions"}, {"id": J, "title": "JSON"}, {"id": H, "title": "HTTP"},
               {"id": "database", "title": "Database (SQLite)"}, {"id": E, "title": "Errors"}, {"id": T, "title": "Tasks (go / await)"},
-              {"id": HB, "title": "Hub (messages between requests)"}, {"id": CL, "title": "Other servers and programs"},
+              {"id": HB, "title": "Hub (messages between requests)"}, {"id": CL, "title": "Other servers and programs"}, {"id": FI, "title": "Files"},
               {"id": SEC, "title": "Security (hashes, passwords, random)"}]

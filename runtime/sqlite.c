@@ -112,6 +112,14 @@ __attribute__((noreturn)) static void db_unavailable(const char *what, const cha
     db_panic(what, detail);
 }
 
+// Whether item i of a value list is null (SQL NULL): kind 11 = ?string (a NULL pointer), 8 / 9 = ?int / ?float
+// (16-byte pairs: the value, then a "has a value" byte at 8). Other kinds hold no nulls.
+static int db_param_null(List *params, int64_t kind, int64_t i) {
+    if (kind == 11) return ((Str **)params->data)[i] == NULL;
+    if (kind == 8 || kind == 9) return ((uint8_t *)params->data)[i * 16 + 8] == 0;
+    return 0;
+}
+
 #include "postgres.c"
 
 static sqlite3 *db_connect(Str *path) {
@@ -202,7 +210,8 @@ void pn_rows_free(Rows *r) {
     xfree(r);
 }
 
-// prepare one statement and bind the list of values to its ? placeholders (kind: 0 int, 1 float, 3 string)
+// prepare one statement and bind the list of values to its ? placeholders (kind: 0 int, 1 float, 3 string,
+// 8 ?int, 9 ?float, 11 ?string)
 static sqlite3_stmt *db_prepare(Db *d, Str *sql, List *params, int64_t kind, const char *fn) {
     if (!d->h) db_panic(fn, "the database is closed");
     sqlite3_stmt *st = NULL;
@@ -225,9 +234,16 @@ static sqlite3_stmt *db_prepare(Db *d, Str *sql, List *params, int64_t kind, con
     }
     for (int64_t i = 0; i < params->len; i++) {
         int rc;
-        if (kind == 3) {
+        if (db_param_null(params, kind, i)) {
+            rc = sqlite3_bind_null(st, (int)i + 1);
+        } else if (kind == 8) {
+            rc = sqlite3_bind_int64(st, (int)i + 1, *(int64_t *)((char *)params->data + i * 16));
+        } else if (kind == 9) {
+            rc = sqlite3_bind_double(st, (int)i + 1, *(double *)((char *)params->data + i * 16));
+        } else if (kind == 3 || kind == 11) {
             Str *s = ((Str **)params->data)[i];
-            rc = sqlite3_bind_text(st, (int)i + 1, s->data, (int)s->len, SQLITE_TRANSIENT);
+            // the 64-bit length: with an int one, a string over 2 GB would wrap to a wrong or negative length
+            rc = sqlite3_bind_text64(st, (int)i + 1, s->data, (sqlite3_uint64)s->len, SQLITE_TRANSIENT, SQLITE_UTF8);
         } else if (kind == 1) {
             rc = sqlite3_bind_double(st, (int)i + 1, ((double *)params->data)[i]);
         } else {
