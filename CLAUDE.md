@@ -39,7 +39,7 @@ gcc -g -fsanitize=address,undefined runtime.c X.o -lm -pthread -o X_asan && ./X_
 
 | path | what |
 |---|---|
-| `pinac.py` | whole compiler, one file (~7,700 lines at 0.9.0). `Parser` → AST `Node`s; `FuncGen` does type checking, ownership checking and IR emission in one pass |
+| `pinac.py` | whole compiler, one file (~7,800 lines at 0.10.0). `Parser` → AST `Node`s; `FuncGen` does type checking, ownership checking and IR emission in one pass |
 | `runtime.c` + `runtime/*.c` | one translation unit: `runtime.c` only `#include`s `runtime/core.c` (allocator, per-request tracking, panics), `tasks.c` (green threads, scheduler), `values.c` (lists, strings, maps, JSON, objects, UTF-8 checks), `request.c`, `unicode.c` (`mb_*`, `grapheme_*`; table generated into `unicode_data.h`), `text.c` (the small PHP string / list helpers), `jdecode.c` (json_decode into classes), `crypto.c` (SHA-256, HMAC, PBKDF2, random), `hub.c`, `server.c` (HTTP/1.1, epoll/kqueue, SSE), `client.c` (http client, run), `sqlite.c`, `postgres.c` (libpq through dlopen). Build stays `clang ... runtime.c` |
 | `tests/` | `*.pn` + `expected/*.out`; `errors/*.pn` must fail to compile; `panics/*.pn` must exit 1; `server/panics.pn` = handler panics give 500 |
 | `tests/bench/`, `tests/server/api.pn` | the benchmark programs and the JSON API, kept as tests |

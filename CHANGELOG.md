@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.10.0 — 2026-12-14
+
+What the Laravel-style Tack framework needed (pin-language/tack), plus fixes found by new fuzzers and by trying
+bugs that Go and Rust have had. Design notes for each new feature are in pin-language/docs `design/`.
+
+### New
+
+- **WebSocket** (design/websocket.md): `ws_start()`, `ws_receive($ms)` and `ws_send($text)` inside a `serve()`
+  handler. Text messages only, at most 1 MB (strings stay UTF-8): binary closes with 1003, text that is not
+  UTF-8 with 1007, a larger message with 1009, a broken frame with 1002. Fragments are joined and pings
+  answered. Only the handler's task reads; any task of the request may send, so a second task fed by the Hub
+  gives a chat room without locks. A close or a disconnect cancels the request.
+- **`smtp_send($server, $from, $to, $message, $ms)`** (design/smtp.md): hands a message to an SMTP relay. Plain
+  SMTP with no TLS or AUTH, like the HTTP client: the relay next to the program does both. Addresses that could
+  inject a command are refused before connecting; line endings become CRLF and leading dots are escaped.
+- **Files** (design/files.md): `file_get_contents`, `file_put_contents` (with `FILE_APPEND`), `file_exists`,
+  `is_file`, `is_dir`, `filesize`, `unlink`, `mkdir` (always with parents), `scandir`. Whole UTF-8 text files only:
+  a file that is not UTF-8 fails with 415 instead of being changed. Failures `throw` with HTTP-like codes, not
+  `false`. A write replaces the file in one step (temporary file + rename).
+- **PHP's string escapes**: `\x`, octal, `\u{...}`, `\e`, `\v`, `\f`. An escape that would make a string that is
+  not UTF-8 is a compile error.
+- **`hash_hmac_hex($data, $hexkey)`**: HMAC-SHA256 with a key given as hex, for chained signatures such as AWS
+  Signature V4 (checked against AWS's documented example).
+- **`flush()`**: send what was echoed to stdout now (buffered output to a file or pipe lost lines when a
+  long-running worker was stopped).
+- **Class-named modules**: `import app/Models/Post;` lets a file write `Post` for the class that `Post.pn` exports,
+  while `Post::find()` still calls the module's functions.
+- **SQL NULL from `?T` values**: `db_exec`, `db_query`, `db_json`, `db_all` and `db_one` take `list<?string>`,
+  `list<?int>`, `list<?float>` (and literals such as `[$name, null]`); a null binds SQL NULL on SQLite and
+  PostgreSQL.
+- A function named like a built-in now says so, instead of "already defined".
+
+### Security and memory safety
+
+- **Request smuggling:** header lines RFC 9112 forbids (a space before the colon, a bare LF or CR, NUL, folded
+  lines, two `Host`, a bad request line) are refused with 400 (505 for HTTP/2.0) before the handler.
+- **Hash flooding:** map hashes are keyed per process (SipHash-1-3 for strings, a keyed mix for ints), so colliding
+  keys cannot be computed offline. Int-key maps are about 10% slower in a microbenchmark.
+- **HTTP client:** numeric hosts such as `0x7f.1`, `2130706433`, `127.1` and `0177.0.0.1` (which the resolver reads
+  as addresses a text check would not expect; Go CVE-2021-29923, Rust CVE-2021-29922) and service names as ports
+  fail with 400. A heap read past the end of a response (status, `Content-Length`, chunk size, SSE id) is fixed;
+  any server Pin called could trigger it.
+- `date()` with a year that does not fit read outside the day and month name tables; now a panic.
+- `str_pad` / `mb_str_pad` with a length near `PHP_INT_MIN` overflowed.
+- `malloc` failing inside a handler took the whole server down; it is now a panic (500) for that request.
+- SQLite strings are bound with a 64-bit length.
+- WebSocket fix found while building it: when a handler ran immediately, the upgrade request's bytes were still in
+  the input buffer.
+- New fuzzers under ASAN + UBSAN: strings and Unicode, the HTTP client against a mutated server, SQLite, and
+  closures (8,064 programs).
+
+### Performance
+
+- `int a > b` is emitted as `b < a`: the 1,000,000th prime by trial division runs 11% faster on an Apple M2
+  (x86 not measured).
+- macOS: a burst of connections is spread over the workers instead of mostly landing on one.
+
 ## 0.9.0 — 2026-11-12
 
 Breaking, on purpose (strings are always UTF-8): `chr()` above 127 panics (use `mb_chr()`), `substr()` with an
