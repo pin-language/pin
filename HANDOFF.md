@@ -77,7 +77,12 @@ atomic replace) / file_exists / is_file / is_dir / filesize / unlink / mkdir (-p
 text only (non-UTF-8 file = 415), failures via throws; tests/files.pn (also under the sanitizer); Tack's Storage
 got FILESYSTEM_DISK=local.
 Then related tables in the query builder (whereUserName / orderByUserName, built as subqueries). tack 83/83 incl. PG.
-Open: whereHas (has-many), work stealing in the scheduler, WebSocket, SMTP.
+2026-12-14 (owner: "do all of it, don't ask"): whereHas / whereDoesntHave in the builder; smtp_send() (plain SMTP
+to a relay, no TLS/AUTH, design/smtp.md; Tack MAIL_MAILER=smtp builds the MIME); WebSocket: ws_start / ws_receive /
+ws_send in server.c (text only, 1 MB, close codes 1002/1003/1007/1009, one reader task, design/websocket.md;
+tests/server/ws.pn + a Python client in run_tests.py, ASAN clean on macOS), Tack Route::ws with an Origin check.
+Open: work stealing in the scheduler; WebSocket not tried with a browser or behind a proxy; SMTP not tried
+against a real relay.
 
 **Tack M1–M6 are built** (2026-10-26 / 2026-11-08): github.com/pin-language/tack, branch `next` (its default:
 the first push; the repository is **private**), local clone ../pin-tack. M1 file routing, M2 OpenAPI 3.1 from

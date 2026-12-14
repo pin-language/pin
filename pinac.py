@@ -1212,6 +1212,7 @@ PHP_FUNCTION_HINTS = {
              "file (try ...: they can fail)",
     "fwrite": "file_put_contents($path, $text, FILE_APPEND)", "rmdir": "not in Pin yet (unlink() removes files)",
     "rename": "not in Pin yet",
+    "mail": "smtp_send($server, $from, [$to], $message, $ms) hands a message to an SMTP relay",
     "curl_init": "http_get($url, $headers, $ms) / http_post($url, $headers, $body, $ms)",
     "exec": "run($program, [\"arg\", ...], $ms): no shell, the arguments go to the program as they are",
     "shell_exec": "run($program, [\"arg\", ...], $ms): no shell, so nothing can be injected",
@@ -1259,7 +1260,7 @@ CONSTANTS = {"FILTER_VALIDATE_INT": ("int", 257), "FILTER_VALIDATE_BOOL": ("int"
              "JSON_THROW_ON_ERROR": ("int", 4194304), "FILE_APPEND": ("int", 8), "STR_PAD_LEFT": ("int", 0), "STR_PAD_RIGHT": ("int", 1), "STR_PAD_BOTH": ("int", 2), "PHP_INT_MAX": ("int", 9223372036854775807), "PHP_INT_MIN": ("int", -9223372036854775808),
              "PHP_EOL": ("str", "\n")}
 
-BUILTINS = {"file_get_contents", "file_put_contents", "file_exists", "is_file", "is_dir", "filesize", "unlink", "mkdir", "scandir", "json_raw", "json_at", "json_len", "read_line", "http_get", "http_post", "http_stream", "stream_next", "stream_last_id", "run", "await_all", "await_timeout", "hub_publish", "hub_subscribe", "hub_resume", "hub_next", "hub_last_id",
+BUILTINS = {"ws_start", "ws_receive", "ws_send", "smtp_send", "file_get_contents", "file_put_contents", "file_exists", "is_file", "is_dir", "filesize", "unlink", "mkdir", "scandir", "json_raw", "json_at", "json_len", "read_line", "http_get", "http_post", "http_stream", "stream_next", "stream_last_id", "run", "await_all", "await_timeout", "hub_publish", "hub_subscribe", "hub_resume", "hub_next", "hub_last_id",
             "sse_start", "sse_send", "sse_send_id", "sse_comment", "sleep_ms", "flush", "error", "request_header", "request_has_header", "request_ip", "response_header", "count", "fill", "copy", "sqrt", "intdiv", "strlen", "substr", "strpos", "mb_strlen", "mb_substr", "mb_strpos", "mb_chr", "mb_ord", "grapheme_strlen", "grapheme_substr", "mb_strtolower", "mb_strtoupper", "normalizer_normalize", "sprintf", "printf", "date", "filter_var", "nl2br", "json_validate", "array_key_first", "array_key_last", "ctype_digit", "ctype_alpha", "ctype_alnum", "ctype_space", "ctype_upper", "ctype_lower", "ctype_xdigit", "ksort", "krsort", "asort", "arsort", "range", "array_count_values", "array_flip", "array_combine", "mb_str_split", "fmod", "log", "log10", "exp", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pi", "pow", "is_nan", "is_finite", "is_infinite", "usort", "array_reduce", "array_map", "array_filter", "array_pop", "array_shift", "array_slice", "array_merge", "array_reverse", "array_search", "array_unique", "is_numeric", "str_pad", "mb_str_pad", "ucwords", "strrev", "str_replace", "ltrim", "rtrim", "ucfirst", "lcfirst", "htmlspecialchars", "base64_encode", "base64_decode", "rawurldecode", "urldecode", "number_format", "round", "floor", "ceil", "abs", "max", "min", "in_array", "array_keys", "array_values", "array_sum", "str_contains",
             "str_starts_with", "str_ends_with", "str_repeat", "strtolower", "strtoupper", "trim", "intval",
             "strval", "json_encode", "isset", "array_key_exists", "unset", "serve", "http_status",
@@ -1489,6 +1490,10 @@ declare ptr @pn_jget_raw(ptr, ptr)
 declare ptr @pn_jget_at(ptr, i64)
 declare i64 @pn_jget_len(ptr)
 declare { ptr, ptr } @pn_read_line()
+declare ptr @pn_smtp_send(ptr, ptr, ptr, ptr, i64)
+declare ptr @pn_ws_start()
+declare { ptr, ptr } @pn_ws_receive(i64)
+declare ptr @pn_ws_send(ptr)
 declare { ptr, ptr } @pn_file_get_contents(ptr)
 declare { i64, ptr } @pn_file_put_contents(ptr, ptr, i64)
 declare i64 @pn_file_exists(ptr)
@@ -5622,6 +5627,28 @@ class FuncGen:
             ret = {"file_get_contents": "string", "scandir": "list<string>", "filesize": "int"}.get(name, "void")
             v = self.failing_call(ret, f"@pn_{name}", [f"ptr {path}"], e.line, f"{name}(...)")
             return v, ret, is_heap(ret)
+        if name == "ws_start":
+            self.argc(e, 0)
+            self.failing_call("void", "@pn_ws_start", [], e.line, "ws_start()")
+            return None, "void", False
+        if name == "ws_send":
+            self.argc(e, 1)
+            self.failing_call("void", "@pn_ws_send", [f"ptr {self.str_arg(e, 0)}"], e.line, "ws_send(...)")
+            return None, "void", False
+        if name == "ws_receive":
+            self.argc(e, 1)
+            return self.failing_call("string", "@pn_ws_receive", [f"i64 {self.int_arg(e, 0)}"], e.line,
+                                     "ws_receive(...)"), "string", True
+        if name == "smtp_send":
+            self.argc(e, 5)
+            srv, frm = self.str_arg(e, 0), self.str_arg(e, 1)
+            lv, lt = self.borrow(args[2], "list<string>")
+            if lt != "list<string>":
+                raise CompileError(f"smtp_send() argument 3 is the recipients, a list<string>, not {lt}", e.line)
+            msg = self.str_arg(e, 3)
+            self.failing_call("void", "@pn_smtp_send", [f"ptr {srv}", f"ptr {frm}", f"ptr {lv}", f"ptr {msg}",
+                              f"i64 {self.int_arg(e, 4)}"], e.line, "smtp_send(...)")
+            return None, "void", False
         if name == "file_put_contents":
             self.argc(e, 2, 3)
             path, data = self.str_arg(e, 0), self.str_arg(e, 1)

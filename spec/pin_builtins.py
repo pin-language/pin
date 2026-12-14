@@ -955,6 +955,66 @@ f("sse_comment", H, "sse_comment(string $text): void throws",
 }
 serve(8080, "handle");''', run=False)
 
+f("ws_start", H, "ws_start(): void throws",
+  "Answer a WebSocket upgrade (101); from here on the request is a WebSocket until the handler returns.",
+  r'''function handle(string $method, string $path, string $body): string throws {
+    try ws_start();
+    while (true) {
+        $m = try ws_receive(60000) catch ($e) { return ""; };   // 499: the client left; 504: nothing in 60 s
+        try ws_send("you said: " . $m);
+    }
+    return "";
+}
+serve(8080, "handle");''',
+  ["Fails with 400 when the request is not an upgrade (`Upgrade: websocket`, `Connection: Upgrade`, version 13, "
+   "a key). Response headers added before it go out with the 101.",
+   "A request deadline (`request_deadline()`) no longer applies once the socket is open. When the handler "
+   "returns, the server sends a normal close (1000) and closes the connection.",
+   "Pin does not check `Origin`: a browser sends cookies with a WebSocket from any site, so a handler that "
+   "trusts a session cookie must compare `request_header(\"Origin\")` with its own site (Tack's `Route::ws` does)."],
+  run=False, php="PHP needs an extension or a separate server (Ratchet, Swoole, Laravel Reverb) for this.")
+f("ws_receive", H, "ws_receive(int $ms): string throws",
+  "The next text message from the client, waiting at most `$ms` (other tasks keep running).",
+  r'''function handle(string $method, string $path, string $body): string throws {
+    try ws_start();
+    $m = try ws_receive(5000) catch ($e) { "nothing (" . $e->code . ")"; };
+    try ws_send($m);
+    return "";
+}
+serve(8080, "handle");''',
+  ["Fails with 504 when no message came in time (the socket stays usable), 499 when the client closed or left "
+   "(every wait of the request ends then, so other tasks stop too).",
+   "Text messages only, at most 1 MB: Pin strings are UTF-8 (strings.md ST1). A binary message closes the "
+   "socket with 1003 (fails 415), text that is not UTF-8 with 1007 (400), a larger message with 1009 (413), a "
+   "broken frame with 1002 (400). Fragments are joined; pings are answered.",
+   "Only the handler's own task may call it (it panics in a `go` task); any task of the request may `ws_send()`."],
+  run=False)
+f("ws_send", H, "ws_send(string $text): void throws", "Send a text message to the client.",
+  r'''function forward(string $room): int {
+    $sub = hub_subscribe($room);
+    while (true) {
+        $m = try hub_next($sub, 30000) catch ($e) {
+            if ($e->code == 504) { continue; }
+            return 0;                                  // the client left
+        };
+        try { ws_send($m); } catch ($e) { return 0; }
+    }
+    return 0;
+}
+function handle(string $method, string $path, string $body): string throws {
+    try ws_start();
+    $t = go forward("chat");                            // Hub messages to this client
+    while (true) {
+        $m = try ws_receive(60000) catch ($e) { break; };
+        hub_publish("chat", $m);                       // this client's messages to everyone
+    }
+    $n = await $t;
+    return "";
+}
+serve(8080, "handle");''',
+  ["Fails with 499 when the client is gone, 503 when it reads so slowly that 1 MB waits to be sent."],
+  run=False)
+
 CL = "client"
 f("http_get", CL, "http_get(string $url, map<string,string> $headers, int $ms): string throws",
   "GET an http:// URL and return the body (waits without holding the thread).",
@@ -1023,6 +1083,20 @@ echo try run("sh", ["-c", "exit 3"], 2000) catch ($e) { "exit code " . $e->code;
    "the program cannot be started; 504 when it runs longer than `$ms` (it is killed).",
    "The program reads nothing on stdin; output above 64 MB is cut."],
   php="Instead of `exec()` / `shell_exec()` / `proc_open()`, which go through a shell.")
+
+f("smtp_send", CL, "smtp_send(string $server, string $from, list<string> $to, string $message, int $ms): void throws",
+  "Hand one e-mail to an SMTP server (a relay next to the program): the envelope addresses and the whole message.",
+  r"""$msg = "From: app@example.com\r\nTo: ann@example.com\r\nSubject: Hello\r\n\r\nHi Ann\r\n";
+try smtp_send("127.0.0.1:1025", "app@example.com", ["ann@example.com"], $msg, 10000);""",
+  ["Plain SMTP without STARTTLS or AUTH, like the http client: send to a relay on the same machine or network "
+   "(Postfix as a smarthost, a provider's agent, Mailpit while developing) and let it do TLS and log in to the "
+   "provider (design/smtp.md).",
+   "`$message` is the whole message, headers first; line endings become CRLF and a line starting with `.` is "
+   "escaped. Addresses must be plain (`name@host`, no spaces, `<>` or quotes) or the call fails with 400 before "
+   "anything is sent.",
+   "Fails with 502 when the server refuses (its reply is in the message), 502 when it cannot connect, 504 when "
+   "it does not answer within `$ms`. At most 100 recipients and 32 MB. Waiting does not hold the thread."],
+  run=False, php="Instead of `mail()` (which hands the message to a local sendmail).")
 
 # ----------------------------------------------------------------------------------------- files
 FI = "files"

@@ -100,6 +100,38 @@ static int host_ok(const char *h) {
     return parts == 4;
 }
 
+// A connected, non-blocking socket to host:port (checked by the caller), wrapped in an HConn that is closed if
+// the request panics. NULL + *err on failure.
+static HConn *h_connect(const char *host, const char *port, const char *what, int64_t deadline, PinError **err) {
+    struct addrinfo hints = {0}, *ai = NULL;
+    hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, port, &hints, &ai) != 0 || !ai) {
+        char m[300]; snprintf(m, sizeof m, "%s: cannot find host %s", what, host);
+        *err = make_error(502, m); return NULL;
+    }
+    int fd = socket(ai->ai_family, SOCK_STREAM, 0);
+    if (fd < 0) { freeaddrinfo(ai); *err = make_error(502, "cannot open a socket"); return NULL; }
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+#ifdef __APPLE__
+    { int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+#endif
+    int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+    freeaddrinfo(ai);
+    HConn *h = calloc(1, sizeof *h);
+    if (!h) oom();
+    h->fd = fd; h->body_left = -1;
+    h->res = pn_res_add(h_close_res, h);        // closed if the request panics
+    if (rc < 0 && errno != EINPROGRESS) { h_free(h); *err = h_error(-1, what); return NULL; }
+    if (rc < 0) {
+        int w = wait_fds(&fd, 1, 1, deadline), soerr = 0;
+        socklen_t sl = sizeof soerr;
+        if (w <= 0) { h_free(h); *err = h_error(w == 0 ? -2 : -3, what); return NULL; }
+        getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
+        if (soerr) { h_free(h); char m[300]; snprintf(m, sizeof m, "%s: cannot connect", what); *err = make_error(502, m); return NULL; }
+    }
+    return h;
+}
+
 // http://host[:port]/path -> connected socket, request sent, response headers read. NULL + *err on failure.
 static HConn *h_open(const char *method, Str *url, Map *headers, Str *body, const char *accept, int64_t deadline,
                      int *status, PinError **err) {
@@ -133,32 +165,9 @@ static HConn *h_open(const char *method, Str *url, Map *headers, Str *body, cons
     if (atoi(port) < 1 || atoi(port) > 65535) { *err = make_error(400, "the URL's port is not valid"); return NULL; }
     if (!host_ok(host)) { *err = make_error(400, "the URL's host is not a name or a plain IPv4 address (a.b.c.d, no leading zeros)"); return NULL; }
 
-    struct addrinfo hints = {0}, *ai = NULL;
-    hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(host, port, &hints, &ai) != 0 || !ai) {
-        char m[300]; snprintf(m, sizeof m, "%s: cannot find host %s", what, host);
-        *err = make_error(502, m); return NULL;
-    }
-    int fd = socket(ai->ai_family, SOCK_STREAM, 0);
-    if (fd < 0) { freeaddrinfo(ai); *err = make_error(502, "cannot open a socket"); return NULL; }
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-#ifdef __APPLE__
-    { int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
-#endif
-    int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
-    freeaddrinfo(ai);
-    HConn *h = calloc(1, sizeof *h);
-    if (!h) oom();
-    h->fd = fd; h->body_left = -1;
-    h->res = pn_res_add(h_close_res, h);        // closed if the request panics
-    if (rc < 0 && errno != EINPROGRESS) { h_free(h); *err = h_error(-1, what); return NULL; }
-    if (rc < 0) {
-        int w = wait_fds(&fd, 1, 1, deadline), soerr = 0;
-        socklen_t sl = sizeof soerr;
-        if (w <= 0) { h_free(h); *err = h_error(w == 0 ? -2 : -3, what); return NULL; }
-        getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
-        if (soerr) { h_free(h); char m[300]; snprintf(m, sizeof m, "%s: cannot connect", what); *err = make_error(502, m); return NULL; }
-    }
+    HConn *h = h_connect(host, port, what, deadline, err);
+    if (!h) return NULL;
+    int fd = h->fd;
     // the request
     size_t cap = 512 + plen + (body ? (size_t)body->len : 0), n = 0;
     if (headers) for (int64_t i = 0; i < headers->used; i++) if (headers->e[i].alive)
@@ -498,4 +507,140 @@ StrOrError pn_run(Str *cmd, List *args, int64_t ms) {
     pn_str_free(err);
     r.value = str_make_valid(out);              // another program's bytes: U+FFFD where they are not UTF-8
     return r;
+}
+
+// --- smtp_send(): hand one message to an SMTP server (design/smtp.md)
+// Plain SMTP, no STARTTLS and no AUTH, like the http client (design/tls.md): it talks to a relay next to the
+// program (Postfix, a provider's local agent, or Mailpit while developing), and the relay does TLS and
+// authentication outward. Every wait goes through wait_fds(), so sending does not hold the thread.
+
+static int smtp_write(HConn *h, const char *p, size_t n, int64_t deadline) {
+    for (size_t off = 0; off < n;) {
+        ssize_t w = write(h->fd, p + off, n - off);
+        if (w > 0) { off += (size_t)w; continue; }
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            int r = wait_fds(&h->fd, 1, 1, deadline);
+            if (r == 0) return -2;
+            if (r < 0) return -3;
+            continue;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+// One reply ("250-..." lines then "250 ..."): its code, or <0 as h_more. The last line's text goes to msg.
+static int smtp_reply(HConn *h, int64_t deadline, char *msg, size_t msgcap) {
+    for (;;) {
+        char *nl = h->len ? memchr(h->buf, '\n', h->len) : NULL;
+        if (!nl) {
+            if (h->len > 4096) return -1;                       // a line that long is not SMTP
+            int r = h_more(h, deadline);
+            if (r <= 0) return r == 0 ? -1 : r;
+            continue;
+        }
+        size_t n = (size_t)(nl - h->buf) + 1;
+        int ok = n >= 4 && h->buf[0] >= '2' && h->buf[0] <= '5' && h->buf[1] >= '0' && h->buf[1] <= '9'
+                 && h->buf[2] >= '0' && h->buf[2] <= '9' && (h->buf[3] == ' ' || h->buf[3] == '-' || h->buf[3] == '\r');
+        if (!ok) return -1;
+        int code = (h->buf[0] - '0') * 100 + (h->buf[1] - '0') * 10 + (h->buf[2] - '0');
+        int last = h->buf[3] != '-';
+        if (last) {
+            size_t t = n - 4;
+            while (t && (h->buf[4 + t - 1] == '\n' || h->buf[4 + t - 1] == '\r')) t--;
+            if (n < 4) t = 0;
+            if (t >= msgcap) t = msgcap - 1;
+            memcpy(msg, h->buf + (n > 4 ? 4 : n), t); msg[t] = 0;
+            for (size_t i = 0; i < t; i++) if ((unsigned char)msg[i] < 0x20 || (unsigned char)msg[i] > 0x7e) msg[i] = '?';
+        }
+        h_take(h, n);
+        if (last) return code;
+    }
+}
+
+// An address for MAIL FROM / RCPT TO: 1-254 visible ASCII characters with an @, no < > or spaces. Anything else
+// could end the command early and start another one.
+static int smtp_addr_ok(Str *a) {
+    if (a->len < 3 || a->len > 254 || !memchr(a->data, '@', (size_t)a->len)) return 0;
+    for (int64_t i = 0; i < a->len; i++) {
+        unsigned char c = (unsigned char)a->data[i];
+        if (c <= 0x20 || c >= 0x7f || c == '<' || c == '>' || c == '(' || c == ')' || c == ',' || c == ';' || c == '\\' || c == '"') return 0;
+    }
+    return 1;
+}
+
+PinError *pn_smtp_send(Str *server, Str *from, List *to, Str *message, int64_t ms) {
+    int64_t deadline = now_ms() + (ms > 0 ? ms : 0);
+    char host[256], port[8], what[300], m[700];
+    snprintf(what, sizeof what, "smtp_send(%.*s)", (int)(server->len > 200 ? 200 : server->len), server->data);
+    const char *colon = server->len ? memchr(server->data, ':', (size_t)server->len) : NULL;
+    size_t hl = colon ? (size_t)(colon - server->data) : 0, pl = colon ? (size_t)(server->len - (int64_t)hl - 1) : 0;
+    if (!colon || hl == 0 || hl >= sizeof host || pl == 0 || pl >= 6) return make_error(400, "smtp_send(): the server is host:port, such as 127.0.0.1:25");
+    memcpy(host, server->data, hl); host[hl] = 0;
+    memcpy(port, colon + 1, pl); port[pl] = 0;
+    for (size_t i = 0; i < hl; i++) { unsigned char c = (unsigned char)host[i]; if (c <= 0x20 || c >= 0x7f || c == '/') return make_error(400, "smtp_send(): the server's host is not valid"); }
+    for (size_t i = 0; i < pl; i++) if (port[i] < '0' || port[i] > '9') return make_error(400, "smtp_send(): the server's port is not valid");
+    if (atoi(port) < 1 || atoi(port) > 65535) return make_error(400, "smtp_send(): the server's port is not valid");
+    if (!host_ok(host)) return make_error(400, "smtp_send(): the server's host is not a name or a plain IPv4 address (a.b.c.d, no leading zeros)");
+    if (!smtp_addr_ok(from)) return make_error(400, "smtp_send(): the sender is not a plain address (name@host, no spaces, < > or quotes)");
+    if (to->len == 0) return make_error(400, "smtp_send(): no recipients");
+    if (to->len > 100) return make_error(400, "smtp_send(): more than 100 recipients");
+    for (int64_t i = 0; i < to->len; i++)
+        if (!smtp_addr_ok(((Str **)to->data)[i])) return make_error(400, "smtp_send(): a recipient is not a plain address (name@host, no spaces, < > or quotes)");
+    if (message->len > ((int64_t)32 << 20)) return make_error(413, "smtp_send(): the message is larger than 32 MB");
+
+    PinError *err = NULL;
+    HConn *h = h_connect(host, port, what, deadline, &err);
+    if (!h) return err;
+    char txt[400];
+    int code = smtp_reply(h, deadline, txt, sizeof txt), want = 220;
+    // the conversation; each step: send a command (or nothing), expect a 2xx/3xx code
+    char line[600];
+    int step = 0;
+    int64_t rcpt = 0;
+    for (;;) {
+        if (code < 0) { h_free(h); return h_error(code, what); }
+        if (code != want && !(want == 250 && code == 251)) {
+            snprintf(m, sizeof m, "%s: the server answered %d %s", what, code, txt);
+            smtp_write(h, "QUIT\r\n", 6, deadline);
+            h_free(h);
+            return make_error(502, m);
+        }
+        int n = 0;
+        if (step == 0) { n = snprintf(line, sizeof line, "EHLO pin\r\n"); want = 250; step = 1; }
+        else if (step == 1) { n = snprintf(line, sizeof line, "MAIL FROM:<%.*s>\r\n", (int)from->len, from->data); want = 250; step = 2; }
+        else if (step == 2) {
+            Str *r = ((Str **)to->data)[rcpt++];
+            n = snprintf(line, sizeof line, "RCPT TO:<%.*s>\r\n", (int)r->len, r->data); want = 250;
+            if (rcpt == to->len) step = 3;
+        }
+        else if (step == 3) { n = snprintf(line, sizeof line, "DATA\r\n"); want = 354; step = 4; }
+        else if (step == 4) {
+            // the message: line endings become CRLF, a line starting with "." gets another (dot-stuffing), then "."
+            size_t cap = (size_t)message->len * 2 + 8, k = 0;
+            char *d = malloc(cap);
+            if (!d) oom();
+            int bol = 1;
+            for (int64_t i = 0; i < message->len; i++) {
+                char c = message->data[i];
+                if (bol && c == '.') d[k++] = '.';
+                if (c == '\r') { d[k++] = '\r'; d[k++] = '\n'; if (i + 1 < message->len && message->data[i + 1] == '\n') i++; bol = 1; continue; }
+                if (c == '\n') { d[k++] = '\r'; d[k++] = '\n'; bol = 1; continue; }
+                d[k++] = c; bol = 0;
+            }
+            if (!bol) { d[k++] = '\r'; d[k++] = '\n'; }
+            memcpy(d + k, ".\r\n", 3); k += 3;
+            int w = smtp_write(h, d, k, deadline);
+            free(d);
+            if (w < 0) { h_free(h); return h_error(w, what); }
+            want = 250; step = 5;
+            code = smtp_reply(h, deadline, txt, sizeof txt);
+            continue;
+        }
+        else { smtp_write(h, "QUIT\r\n", 6, deadline); h_free(h); return NULL; }   // accepted: the QUIT answer does not matter
+        int w = smtp_write(h, line, (size_t)n, deadline);
+        if (w < 0) { h_free(h); return h_error(w, what); }
+        code = smtp_reply(h, deadline, txt, sizeof txt);
+    }
 }
