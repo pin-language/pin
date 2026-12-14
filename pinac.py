@@ -4213,19 +4213,21 @@ class FuncGen:
         def literal(n):
             return n.kind == "str" or (n.kind == "var" and n.name in trusted) or \
                 (n.kind == "bin" and n.op == "." and literal(n.l) and literal(n.r)) or \
-                (n.kind == "call" and self.sql_call(n, literal) is not None)
+                (n.kind == "call" and self.sql_call(n, literal) is not None) or \
+                (n.kind == "index" and sql_item_ok(n, trusted))
         if not literal(e.args[1]):
             raise CompileError(
                 f"{e.name}(): write the SQL as string literals in the code and pass values with ? placeholders, "
                 f'e.g. {e.name}($db, "SELECT * FROM t WHERE id = ?", [strval($id)]). A variable works too when it is '
-                f'built only from literals: $sql = "SELECT ..."; if ($sort == "qty") {{ $sql .= " ORDER BY qty"; }}, or a '
-                f'function that returns only literals. '
+                f'built only from literals: $sql = "SELECT ..."; if ($sort == "qty") {{ $sql .= " ORDER BY qty"; }}, an item of a '
+                f'list or map of literals ($cols[$i] with $cols = ["id", "name"]), or a function that returns only '
+                f'literals. '
                 f"SQL built from other values could let a client inject SQL", e.line)
 
         def text(n):                            # the literal text; a variable's pieces are checked one by one below
             if n.kind == "str":
                 return n.val
-            if n.kind in ("var", "call"):
+            if n.kind in ("var", "call", "index"):
                 return ""
             return text(n.l) + text(n.r)
 
@@ -4234,6 +4236,10 @@ class FuncGen:
                 return trusted[n.name]
             if n.kind == "call":
                 return self.sql_call(n, literal) or []
+            if n.kind == "index":
+                while n.kind == "index":
+                    n = n.seq
+                return trusted.get(n.name, []) if n.kind == "var" else []
             return var_pieces(n.l) + var_pieces(n.r) if n.kind == "bin" else []
         why = session_sql(text(e.args[1])) or next(filter(None, map(session_sql, var_pieces(e.args[1]))), None)
         if why:
@@ -7666,6 +7672,11 @@ def trusted_sql_vars(body, params, trusted_params=(), call_pieces=None):
     writes in the function count), which is simple and sound."""
     writes = {}
 
+    def root_var(e):                            # $xs in $xs[1], $t[$i][$j], $xs[]
+        while e.kind in ("index", "append"):
+            e = e.seq
+        return e.name if e.kind == "var" else None
+
     def scan(x):
         if isinstance(x, (list, tuple)):
             for y in x:
@@ -7675,12 +7686,17 @@ def trusted_sql_vars(body, params, trusted_params=(), call_pieces=None):
             return
         if x.kind == "assign" and x.target.kind == "var":
             writes.setdefault(x.target.name, []).append((x.op, x.val))
+        elif x.kind == "assign" and x.target.kind in ("index", "append") and root_var(x.target):
+            # an item written into a list / map: it must be literal too (the "=" of item writes)
+            writes.setdefault(root_var(x.target), []).append(("item", x.val) if x.op == "=" else None)
         elif x.kind == "decl":
             writes.setdefault(x.name, []).append(("=", x.val) if x.val is not None else None)
         elif x.kind == "foreach":
             for n in (x.key, x.var):
                 if n:
                     writes.setdefault(n, []).append(None)
+            if getattr(x, "ref", False) and x.seq.kind == "var":     # foreach ($xs as &$v) can change the items
+                writes.setdefault(x.seq.name, []).append(None)
         elif x.kind in ("try", "trystmt") and getattr(x, "var", None):
             writes.setdefault(x.var, []).append(None)
         elif x.kind == "ref" and x.e.kind == "var":
@@ -7693,11 +7709,17 @@ def trusted_sql_vars(body, params, trusted_params=(), call_pieces=None):
         writes.setdefault(p, []).append(None)
     for p in trusted_params:                    # a helper's string parameters: checked at each call instead
         writes.setdefault(p, [])
-    trusted = {n for n, ws in writes.items() if all(w is not None and w[0] in ("=", ".=") for w in ws)}
+    trusted = {n for n, ws in writes.items() if all(w is not None and w[0] in ("=", ".=", "item") for w in ws)}
 
     def pieces_ok(e, ok):
         if e.kind == "str":
             return True
+        if e.kind == "listlit":                 # a list / map of literal pieces: its items are literal (pin, tack#3)
+            return all(pieces_ok(i, ok) for i in e.items)
+        if e.kind == "maplit":
+            return all(pieces_ok(v, ok) for _, v in e.pairs)
+        if e.kind == "index":
+            return sql_item_ok(e, ok)
         if e.kind == "bin" and e.op == ".":
             return pieces_ok(e.l, ok) and pieces_ok(e.r, ok)
         if e.kind == "call" and call_pieces is not None:
@@ -7713,10 +7735,28 @@ def trusted_sql_vars(body, params, trusted_params=(), call_pieces=None):
     def lits(e):
         if e.kind == "str":
             return [e.val]
+        if e.kind == "listlit":
+            return [t for i in e.items for t in lits(i)]
+        if e.kind == "maplit":
+            return [t for _, v in e.pairs for t in lits(v)]
+        if e.kind == "index":
+            r = root_var(e)
+            return [t for w in writes.get(r, []) if w for t in lits(w[1])] if r in trusted else []
         if e.kind == "call" and call_pieces is not None:
             return call_pieces(e, lambda a: pieces_ok(a, trusted)) or []
         return lits(e.l) + lits(e.r) if e.kind == "bin" else []
     return {n: [t for _, v in writes[n] for t in lits(v)] for n in trusted}
+
+
+SQL_LITERAL_LISTS = True    # items of a literal-only list / map count as literal SQL (Tack checks for this)
+
+
+def sql_item_ok(e, ok):
+    """$cols[$i], $t[$i][$j], $m["k"] where the list / map was built only from literal pieces: the item is one of
+    them whatever the index (an index out of range panics), so it is literal SQL too."""
+    while e.kind == "index":
+        e = e.seq
+    return e.kind == "var" and e.name in ok
 
 
 def resolve_call(mod, e, mid, table):
@@ -7789,6 +7829,8 @@ def sql_literal_fn(mod, key, seen=frozenset()):
                 return ok(e.l) and ok(e.r)
             if e.kind == "var":
                 return e.name in trusted
+            if e.kind == "index":
+                return sql_item_ok(e, trusted)
             return call_pieces(e, ok) is not None
 
         def pieces(e):
@@ -7798,6 +7840,10 @@ def sql_literal_fn(mod, key, seen=frozenset()):
                 return pieces(e.l) + pieces(e.r)
             if e.kind == "var":
                 return trusted.get(e.name, [])
+            if e.kind == "index":
+                while e.kind == "index":
+                    e = e.seq
+                return trusted.get(e.name, []) if e.kind == "var" else []
             return call_pieces(e, ok) or []
         if rets and all(ok(r) for r in rets):
             res = [t for r in rets for t in pieces(r)]

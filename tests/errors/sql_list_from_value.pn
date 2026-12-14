@@ -1,0 +1,3 @@
+$cols = ["id", env("COL")];                     // built from a value from outside
+$db = db_open(":memory:");
+echo db_json($db, "SELECT " . $cols[0] . " FROM t", []), "\n";
