@@ -820,6 +820,198 @@ if "--no-server" not in sys.argv:
             proc.wait(timeout=5)
 
 PG_URL = os.environ.get("PIN_TEST_POSTGRES", "")
+if "--no-server" not in sys.argv:
+    print("WebSocket (tests/server/ws.pn on :8131, 2 threads)")
+    import base64 as _b64, hashlib as _hl, struct as _st  # noqa: E402
+
+    def ws_open(path):
+        s = socket.create_connection(("127.0.0.1", 8131), timeout=5)
+        key = _b64.b64encode(os.urandom(16)).decode()
+        s.sendall((f"GET {path} HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                   f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = s.recv(1)
+            if not chunk:
+                break
+            head += chunk
+        want = _b64.b64encode(_hl.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        return s, head.decode("latin-1"), want
+
+    def ws_frame(op, data, fin=True, mask=True):
+        n = len(data)
+        h = bytes([(0x80 if fin else 0) | op])
+        mb = 0x80 if mask else 0
+        h += bytes([mb | n]) if n < 126 else bytes([mb | 126]) + _st.pack(">H", n) if n < 65536 else bytes([mb | 127]) + _st.pack(">Q", n)
+        if not mask:
+            return h + data
+        m = os.urandom(4)
+        return h + m + bytes(b ^ m[i % 4] for i, b in enumerate(data))
+
+    def ws_read(s):
+        def exact(k):
+            b = b""
+            while len(b) < k:
+                c = s.recv(k - len(b))
+                if not c:
+                    raise EOFError
+                b += c
+            return b
+        a, b = exact(2)
+        n = b & 127
+        if n == 126:
+            n = _st.unpack(">H", exact(2))[0]
+        elif n == 127:
+            n = _st.unpack(">Q", exact(8))[0]
+        return a & 15, exact(n)
+
+    out = os.path.join(BUILD, "server_ws")
+    b = build(os.path.join(ROOT, "tests", "server", "ws.pn"), out)
+    if b.returncode:
+        fail("tests/server/ws.pn", "build failed: " + b.stderr[-400:])
+    else:
+        proc = subprocess.Popen([out], env=dict(os.environ, PN_THREADS="2"), stdout=subprocess.DEVNULL,
+                                stderr=server_log(out))
+        try:
+            for _ in range(50):
+                try:
+                    socket.create_connection(("127.0.0.1", 8131), timeout=0.2).close()
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            s, head, want = ws_open("/echo")
+            hs = head.startswith("HTTP/1.1 101") and f"Sec-WebSocket-Accept: {want}" in head
+            s.sendall(ws_frame(1, "สวัสดี".encode()))
+            r1 = ws_read(s)
+            s.sendall(ws_frame(1, b"fr", fin=False) + ws_frame(9, b"p1") + ws_frame(0, "ag ไทย".encode()))
+            r2, r3 = ws_read(s), ws_read(s)
+            big = "x" * 70000
+            s.sendall(ws_frame(1, big.encode()))
+            r4 = ws_read(s)
+            s.sendall(ws_frame(1, b"bye"))
+            r5 = ws_read(s)
+            s.close()
+            (ok if hs and r1 == (1, "echo: สวัสดี (6)".encode()) and r2 == (10, b"p1")
+             and r3 == (1, "echo: frag ไทย (8)".encode()) and r4 == (1, f"echo: {big} (70000)".encode())
+             and r5[0] == 8 and r5[1][:2] == b"\x03\xe8"
+             else lambda n: fail(n, repr((head[:200], r1, r2, r3, r4[0], len(r4[1]), r5))))(
+                "handshake (Sec-WebSocket-Accept), UTF-8 text, fragments, a ping between them, 70 KB, close 1000")
+            closes = []
+            for frames in ([ws_frame(2, b"\x00\x01")], [ws_frame(1, b"\xff\xfe")], [ws_frame(1, b"x", mask=False)],
+                           [ws_frame(1, b"y" * (1024 * 1024 + 1))], [ws_frame(0, b"no start")]):
+                s, _, _ = ws_open("/echo")
+                try:
+                    for f in frames:
+                        s.sendall(f)      # the server may close before it has read all of a 1 MB frame
+                except OSError:
+                    pass
+                try:
+                    op, data = ws_read(s)
+                    closes.append(_st.unpack(">H", data[:2])[0] if op == 8 and len(data) >= 2 else ("op", op))
+                except (EOFError, OSError) as e:
+                    closes.append(repr(e))
+                s.close()
+            (ok if closes == [1003, 1007, 1002, 1009, 1002] else lambda n: fail(n, repr(closes)))(
+                "refused with the right close code: binary 1003, not UTF-8 1007, unmasked 1002, over 1 MB 1009, "
+                "a stray continuation 1002")
+            s, _, _ = ws_open("/echo")
+            s.sendall(ws_frame(8, b"\x03\xe8"))
+            cl = ws_read(s)
+            s.close()
+            (ok if cl[0] == 8 else lambda n: fail(n, repr(cl)))("a close from the client is answered with a close")
+            st = http(8131, "GET", "/plain")
+            (ok if st[0] == 400 else lambda n: fail(n, repr(st)))("ws_start() on a plain GET fails with 400")
+            a, _, _ = ws_open("/chat?room=r1")
+            c2, _, _ = ws_open("/chat?room=r1")
+            j = (ws_read(a), ws_read(c2))
+            a.sendall(ws_frame(1, b"hello room"))
+            ga, gb = ws_read(a), ws_read(c2)
+            a.close()
+            c2.sendall(ws_frame(1, b"still here"))
+            gb2 = ws_read(c2)
+            c2.sendall(ws_frame(8, b""))
+            ws_read(c2)
+            c2.close()
+            (ok if j == ((1, b"joined"), (1, b"joined")) and ga == gb == (1, b"hello room") and gb2 == (1, b"still here")
+             else lambda n: fail(n, repr((j, ga, gb, gb2))))(
+                "a chat room: ws_receive in the handler, ws_send from a second task fed by the Hub; one client leaves")
+            for _ in range(200):                     # clients that vanish mid-conversation
+                s, _, _ = ws_open("/chat?room=r2")
+                s.sendall(ws_frame(1, b"x")[:3])
+                s.close()
+            time.sleep(1.5)
+            st = http(8131, "GET", "/")
+            (ok if st == (200, '{"ok":true}') and proc.poll() is None else lambda n: fail(n, repr(st)))(
+                "200 WebSocket clients that vanish mid-frame: the server keeps going")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+print("smtp_send() (tests/server/smtp.pn against a fake SMTP server on :8125)")
+if True:
+    import socket as _sk, threading as _th  # noqa: E402
+    got = []
+    lsock = _sk.socket()
+    lsock.setsockopt(_sk.SOL_SOCKET, _sk.SO_REUSEADDR, 1)
+    lsock.bind(("127.0.0.1", 8125))
+    lsock.listen(8)
+
+    def smtp_conv(c):
+        f = c.makefile("rb")
+        c.sendall(b"220 fake ESMTP\r\n")
+        while True:
+            line = f.readline()
+            if not line:
+                return
+            cmd = line.decode("latin-1").rstrip("\r\n")
+            if cmd.startswith("EHLO"):
+                c.sendall(b"250-fake\r\n250-8BITMIME\r\n250 SIZE 1000000\r\n")
+            elif cmd.startswith("MAIL FROM:"):
+                got.append(cmd)
+                c.sendall(b"550 5.7.1 not you\r\n" if "bad@" in cmd else b"250 ok\r\n")
+            elif cmd.startswith("RCPT TO:"):
+                got.append(cmd)
+                c.sendall(b"250 ok\r\n")
+            elif cmd == "DATA":
+                c.sendall(b"354 go on\r\n")
+                data = b""
+                while not data.endswith(b"\r\n.\r\n"):
+                    chunk = f.readline()
+                    if not chunk:
+                        return
+                    data += chunk
+                got.append(data.decode())
+                c.sendall(b"250 queued\r\n")
+            elif cmd == "QUIT":
+                c.sendall(b"221 bye\r\n")
+                return
+            else:
+                c.sendall(b"500 what\r\n")
+
+    def smtp_serve():
+        while True:
+            try:
+                c, _ = lsock.accept()
+            except OSError:
+                return
+            with c:
+                try:
+                    smtp_conv(c)
+                except OSError:
+                    pass
+    _th.Thread(target=smtp_serve, daemon=True).start()
+    sb = build(os.path.join(ROOT, "tests", "server", "smtp.pn"), os.path.join(BUILD, "smtp"))
+    sr = run(os.path.join(BUILD, "smtp"), timeout=60) if not sb.returncode else sb
+    lsock.close()
+    want_out = "sent\n502\n400\n400\n400\n400\n400\n502\n"
+    want_data = ("From: a@example.com\r\nTo: b@example.com\r\nSubject: hi\r\n\r\nline one\r\n..starts with a dot\r\n"
+                 "..\r\nlast\r\n.\r\n")
+    good = (not sb.returncode and sr.stdout == want_out and len(got) >= 4 and got[0] == "MAIL FROM:<a@example.com>"
+            and got[1:3] == ["RCPT TO:<b@example.com>", "RCPT TO:<c@example.com>"] and got[3] == want_data
+            and not any("RCPT TO:<x@y.z" in g for g in got))
+    (ok if good else lambda n: fail(n, repr((sr.stdout + sr.stderr)[-400:]) + " " + repr(got[:4])))(
+        "smtp_send(): envelope, CRLF line endings, dot-stuffing; refused sender = 502; bad addresses never sent")
+
 if not PG_URL:
     print("PostgreSQL (tests/pg, tests/server/pg.pn): skipped — set PIN_TEST_POSTGRES to a database URL that may be emptied")
 else:

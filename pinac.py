@@ -89,7 +89,7 @@ class Node:
 
 
 TYPE_NAMES = {"int", "float", "bool", "string", "list", "map", "void", "db", "rows", "sub", "stream"}
-ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", '"': '"', "'": "'", "$": "$", "0": "\0"}
+ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", '"': '"', "'": "'", "$": "$", "e": "\x1b", "v": "\v", "f": "\f"}
 INTERP_RE = re.compile(r"(?<!\\)(\{\$[^{}\"]*\}|\$[A-Za-z_]\w*(?:->[A-Za-z_]\w*)?)")
 
 
@@ -103,19 +103,57 @@ def set_line(node, line):
             set_line(v, line)
 
 
-def unescape(body, double):
+def byte_char(b):
+    """One byte of a string literal: ASCII as itself, 0x80-0xFF as a lone surrogate (Python's surrogateescape), so
+    "\\xc3\\xa9" encodes back to those two bytes (é) with encode_lit(). unescape() refuses bytes that are not UTF-8."""
+    return chr(b) if b < 0x80 else chr(0xDC00 + b)
+
+
+def encode_lit(s):
+    return s.encode("utf-8", "surrogateescape")
+
+
+def unescape(body, double, line=None):
     if not double:
         return body.replace("\\'", "'").replace("\\\\", "\\")
     out, i = [], 0
     while i < len(body):
         c = body[i]
-        if c == "\\" and i + 1 < len(body) and body[i + 1] in ESCAPES:
-            out.append(ESCAPES[body[i + 1]])
+        nxt = body[i + 1] if i + 1 < len(body) else ""
+        if c == "\\" and nxt == "x" and i + 2 < len(body) and body[i + 2] in "0123456789abcdefABCDEF":
+            j = i + 2                                   # PHP: \x and one or two hex digits = that byte
+            while j < len(body) and j < i + 4 and body[j] in "0123456789abcdefABCDEF":
+                j += 1
+            out.append(byte_char(int(body[i + 2:j], 16)))
+            i = j
+        elif c == "\\" and nxt in "01234567" and nxt != "":
+            j = i + 1                                   # PHP: \ and one to three octal digits = that byte
+            while j < len(body) and j < i + 4 and body[j] in "01234567":
+                j += 1
+            out.append(byte_char(int(body[i + 1:j], 8) & 0xFF))
+            i = j
+        elif c == "\\" and nxt == "u" and body[i + 2:i + 3] == "{":
+            end = body.find("}", i + 3)                 # PHP: \u{1F600} = that code point in UTF-8
+            hexd = body[i + 3:end] if end > 0 else ""
+            if not hexd or any(h not in "0123456789abcdefABCDEF" for h in hexd) or int(hexd, 16) > 0x10FFFF \
+                    or 0xD800 <= int(hexd, 16) <= 0xDFFF:
+                raise CompileError("\\u{...} needs a Unicode code point in hex, like \\u{e9} or \\u{1F600}", line)
+            out.append(chr(int(hexd, 16)))
+            i = end + 1
+        elif c == "\\" and nxt in ESCAPES and nxt != "":
+            out.append(ESCAPES[nxt])
             i += 2
         else:
             out.append(c)
             i += 1
-    return "".join(out)
+    s = "".join(out)
+    try:
+        encode_lit(s).decode("utf-8")
+    except UnicodeDecodeError:
+        raise CompileError("this string's \\x or octal escapes do not make valid UTF-8: every Pin string is UTF-8 "
+                           "(design/strings.md ST1), so raw bytes such as \"\\x89\" cannot be written; "
+                           "\"\\xc3\\xa9\" (é) can", line)
+    return s
 
 
 # ----------------------------------------------------------------------------- parser
@@ -785,9 +823,9 @@ class Parser:
                             part = Node("field", t.line, obj=part, name=f)
                         parts.append(part)
                     elif piece:
-                        parts.append(Node("str", t.line, val=unescape(piece, True)))
+                        parts.append(Node("str", t.line, val=unescape(piece, True, t.line)))
                 return Node("interp", t.line, parts=parts)
-            return Node("str", t.line, val=unescape(body, double))
+            return Node("str", t.line, val=unescape(body, double, t.line))
         if t.kind == "VAR":
             self.eat()
             return Node("var", t.line, name=t.val)
@@ -1004,6 +1042,9 @@ def esize(t):
 # Map value kinds for ?int / ?float / ?bool: the value in the entry's 8-byte slot, and null as bit 2 of the entry's
 # "alive" word right after it (runtime/values.c Entry: alive = 1 has a value, 3 is null). 8 + the kind of the value.
 OPT_KIND = {"?int": 8, "?float": 9, "?bool": 10}
+# The kinds of the value lists db_exec / db_query / db_json take (runtime db_prepare / pg_query): a null item
+# is SQL NULL. ?string items are string pointers that may be NULL; ?int / ?float items are 16-byte pairs.
+SQL_PARAM_KIND = {"int": 0, "float": 1, "string": 3, "?int": 8, "?float": 9, "?string": 11}
 
 
 def kind_of(t):
@@ -1167,7 +1208,11 @@ PHP_FUNCTION_HINTS = {
     "getallheaders": "request_header(\"Name\") reads one request header (\"\" if absent)",
     "apache_request_headers": "request_header(\"Name\") reads one request header (\"\" if absent)",
     "setcookie": "response_header(\"Set-Cookie\", \"name=value; HttpOnly; Secure; SameSite=Lax\")",
-    "file_get_contents": "http_get($url, [], 5000) for http:// URLs (no file access yet)", "fopen": "no file access yet",
+    "fopen": "file_get_contents($path) / file_put_contents($path, $text [, FILE_APPEND]) read and write a whole "
+             "file (try ...: they can fail)",
+    "fwrite": "file_put_contents($path, $text, FILE_APPEND)", "rmdir": "not in Pin yet (unlink() removes files)",
+    "rename": "not in Pin yet",
+    "mail": "smtp_send($server, $from, [$to], $message, $ms) hands a message to an SMTP relay",
     "curl_init": "http_get($url, $headers, $ms) / http_post($url, $headers, $body, $ms)",
     "exec": "run($program, [\"arg\", ...], $ms): no shell, the arguments go to the program as they are",
     "shell_exec": "run($program, [\"arg\", ...], $ms): no shell, so nothing can be injected",
@@ -1212,17 +1257,17 @@ CONSTANTS = {"FILTER_VALIDATE_INT": ("int", 257), "FILTER_VALIDATE_BOOL": ("int"
              "INF": ("float", float("inf")), "PHP_FLOAT_EPSILON": ("float", 2.220446049250313e-16),
              "PHP_FLOAT_MAX": ("float", 1.7976931348623157e308), "PHP_FLOAT_MIN": ("float", 2.2250738585072014e-308),
              "JSON_PRETTY_PRINT": ("int", 128), "JSON_UNESCAPED_SLASHES": ("int", 64), "JSON_UNESCAPED_UNICODE": ("int", 256),
-             "JSON_THROW_ON_ERROR": ("int", 4194304), "STR_PAD_LEFT": ("int", 0), "STR_PAD_RIGHT": ("int", 1), "STR_PAD_BOTH": ("int", 2), "PHP_INT_MAX": ("int", 9223372036854775807), "PHP_INT_MIN": ("int", -9223372036854775808),
+             "JSON_THROW_ON_ERROR": ("int", 4194304), "FILE_APPEND": ("int", 8), "STR_PAD_LEFT": ("int", 0), "STR_PAD_RIGHT": ("int", 1), "STR_PAD_BOTH": ("int", 2), "PHP_INT_MAX": ("int", 9223372036854775807), "PHP_INT_MIN": ("int", -9223372036854775808),
              "PHP_EOL": ("str", "\n")}
 
-BUILTINS = {"json_raw", "json_at", "json_len", "read_line", "http_get", "http_post", "http_stream", "stream_next", "stream_last_id", "run", "await_all", "await_timeout", "hub_publish", "hub_subscribe", "hub_resume", "hub_next", "hub_last_id",
-            "sse_start", "sse_send", "sse_send_id", "sse_comment", "sleep_ms", "error", "request_header", "request_has_header", "request_ip", "response_header", "count", "fill", "copy", "sqrt", "intdiv", "strlen", "substr", "strpos", "mb_strlen", "mb_substr", "mb_strpos", "mb_chr", "mb_ord", "grapheme_strlen", "grapheme_substr", "mb_strtolower", "mb_strtoupper", "normalizer_normalize", "sprintf", "printf", "date", "filter_var", "nl2br", "json_validate", "array_key_first", "array_key_last", "ctype_digit", "ctype_alpha", "ctype_alnum", "ctype_space", "ctype_upper", "ctype_lower", "ctype_xdigit", "ksort", "krsort", "asort", "arsort", "range", "array_count_values", "array_flip", "array_combine", "mb_str_split", "fmod", "log", "log10", "exp", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pi", "pow", "is_nan", "is_finite", "is_infinite", "usort", "array_reduce", "array_map", "array_filter", "array_pop", "array_shift", "array_slice", "array_merge", "array_reverse", "array_search", "array_unique", "is_numeric", "str_pad", "mb_str_pad", "ucwords", "strrev", "str_replace", "ltrim", "rtrim", "ucfirst", "lcfirst", "htmlspecialchars", "base64_encode", "base64_decode", "rawurldecode", "urldecode", "number_format", "round", "floor", "ceil", "abs", "max", "min", "in_array", "array_keys", "array_values", "array_sum", "str_contains",
+BUILTINS = {"ws_start", "ws_receive", "ws_send", "smtp_send", "file_get_contents", "file_put_contents", "file_exists", "is_file", "is_dir", "filesize", "unlink", "mkdir", "scandir", "json_raw", "json_at", "json_len", "read_line", "http_get", "http_post", "http_stream", "stream_next", "stream_last_id", "run", "await_all", "await_timeout", "hub_publish", "hub_subscribe", "hub_resume", "hub_next", "hub_last_id",
+            "sse_start", "sse_send", "sse_send_id", "sse_comment", "sleep_ms", "flush", "error", "request_header", "request_has_header", "request_ip", "response_header", "count", "fill", "copy", "sqrt", "intdiv", "strlen", "substr", "strpos", "mb_strlen", "mb_substr", "mb_strpos", "mb_chr", "mb_ord", "grapheme_strlen", "grapheme_substr", "mb_strtolower", "mb_strtoupper", "normalizer_normalize", "sprintf", "printf", "date", "filter_var", "nl2br", "json_validate", "array_key_first", "array_key_last", "ctype_digit", "ctype_alpha", "ctype_alnum", "ctype_space", "ctype_upper", "ctype_lower", "ctype_xdigit", "ksort", "krsort", "asort", "arsort", "range", "array_count_values", "array_flip", "array_combine", "mb_str_split", "fmod", "log", "log10", "exp", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pi", "pow", "is_nan", "is_finite", "is_infinite", "usort", "array_reduce", "array_map", "array_filter", "array_pop", "array_shift", "array_slice", "array_merge", "array_reverse", "array_search", "array_unique", "is_numeric", "str_pad", "mb_str_pad", "ucwords", "strrev", "str_replace", "ltrim", "rtrim", "ucfirst", "lcfirst", "htmlspecialchars", "base64_encode", "base64_decode", "rawurldecode", "urldecode", "number_format", "round", "floor", "ceil", "abs", "max", "min", "in_array", "array_keys", "array_values", "array_sum", "str_contains",
             "str_starts_with", "str_ends_with", "str_repeat", "strtolower", "strtoupper", "trim", "intval",
             "strval", "json_encode", "isset", "array_key_exists", "unset", "serve", "http_status",
             "wrapping_add", "wrapping_sub", "wrapping_mul", "explode", "implode", "sort", "rsort",
             "url_path", "query_param", "form_param", "query_has", "form_has", "floatval", "json_has",
             "db_open", "db_exec", "db_query", "db_json", "db_next", "db_int", "db_float", "db_string",
-            "db_is_null", "db_last_id", "db_error", "db_pool", "db_all", "db_one", "hash", "hash_hmac", "hash_equals", "random_token",
+            "db_is_null", "db_last_id", "db_error", "db_pool", "db_all", "db_one", "hash", "hash_hmac", "hash_hmac_hex", "hash_equals", "random_token",
             "random_int", "password_hash", "password_verify", "env", "time", "request_deadline", "ord", "chr", "rawurlencode", "json_decode", "__jd_doc", "__jd_object", "__jd_field",
             "__jd_int", "__jd_float", "__jd_bool", "__jd_string", "__jd_first", "__jd_next", "__jd_mfirst",
             "__jd_key", "__jd_val", "__jd_mnext", "__jd_has", "__jd_null", "json_string", "json_int", "json_float",
@@ -1344,6 +1389,7 @@ declare i64 @pn_ord(ptr)
 declare ptr @pn_chr(i64)
 declare ptr @pn_rawurlencode(ptr)
 declare ptr @pn_hash_hmac_sha256(ptr, ptr)
+declare ptr @pn_hash_hmac_hex(ptr, ptr)
 declare i64 @pn_hash_equals(ptr, ptr)
 declare ptr @pn_random_token(i64)
 declare i64 @pn_random_int(i64, i64)
@@ -1417,6 +1463,7 @@ declare ptr @pn_obj_new(i64)
 declare void @pn_uncaught(ptr) noreturn cold
 declare i32 @pn_run_main(ptr)
 declare void @pn_sleep(i64)
+declare void @pn_flush()
 declare ptr @pn_go(ptr, ptr)
 declare ptr @pn_await(ptr)
 declare ptr @pn_await_all(ptr, i64, ptr, ptr, ptr)
@@ -1443,6 +1490,19 @@ declare ptr @pn_jget_raw(ptr, ptr)
 declare ptr @pn_jget_at(ptr, i64)
 declare i64 @pn_jget_len(ptr)
 declare { ptr, ptr } @pn_read_line()
+declare ptr @pn_smtp_send(ptr, ptr, ptr, ptr, i64)
+declare ptr @pn_ws_start()
+declare { ptr, ptr } @pn_ws_receive(i64)
+declare ptr @pn_ws_send(ptr)
+declare { ptr, ptr } @pn_file_get_contents(ptr)
+declare { i64, ptr } @pn_file_put_contents(ptr, ptr, i64)
+declare i64 @pn_file_exists(ptr)
+declare i64 @pn_is_file(ptr)
+declare i64 @pn_is_dir(ptr)
+declare { i64, ptr } @pn_filesize(ptr)
+declare ptr @pn_unlink(ptr)
+declare ptr @pn_mkdir(ptr)
+declare { ptr, ptr } @pn_scandir(ptr)
 declare ptr @pn_request_header(ptr)
 declare i64 @pn_request_has_header(ptr)
 declare void @pn_response_header(ptr, ptr)
@@ -1636,7 +1696,7 @@ class Module:
                     helpers += gen_helper(self, name, kind, t)
         h = ["; generated by pinac (prototype)", "%List = type { i64, i64, ptr }"]
         for s, name in self.lits.items():
-            data = s.encode("utf-8") + b"\0"
+            data = encode_lit(s) + b"\0"
             enc = "".join(chr(b) if 32 <= b < 127 and b not in (34, 92) else f"\\{b:02X}" for b in data)
             n = len(data)
             h.append(f'{name} = private unnamed_addr constant {{ i64, i64, [{n} x i8] }} '
@@ -3274,7 +3334,7 @@ class FuncGen:
 
     # --- strings
     def concat(self, parts, line):
-        est = sum(len(p.val.encode()) for p in parts if p.kind == "str") + 16 * sum(p.kind != "str" for p in parts)
+        est = sum(len(encode_lit(p.val)) for p in parts if p.kind == "str") + 16 * sum(p.kind != "str" for p in parts)
         s = self.call("ptr", "@pn_str_new", f"i64 {est}")
         for p in parts:
             s = self.append_part(s, p, line)
@@ -4160,11 +4220,13 @@ class FuncGen:
         return self.str_arg(e, 1)
 
     def params_arg(self, e, i):
-        v, t = self.borrow(e.args[i], "list<string>")
-        if not is_list(t) or elem_of(t) not in ("int", "float", "string"):
+        a = e.args[i]                            # a literal with items types itself: [$name, null] is list<?string>
+        v, t = self.borrow(a, None if a.kind == "listlit" and a.items else "list<string>")
+        if not is_list(t) or elem_of(t) not in SQL_PARAM_KIND:
             raise CompileError(f"{e.name}() argument {i + 1} must be a list of values for the ? placeholders "
-                               f'(list<string>, list<int> or list<float>), e.g. ["tea", "2"]; got {t}', e.line)
-        return v, KIND[elem_of(t)]
+                               f'(list<string>, list<int> or list<float>, or ?string / ?int / ?float items, '
+                               f'where null is SQL NULL), e.g. ["tea", "2"]; got {t}', e.line)
+        return v, SQL_PARAM_KIND[elem_of(t)]
 
     def db_rows_into(self, e, hint):
         """db_all($db, $sql, $params) -> list<C>, db_one(...) -> ?C: the rows as objects of the class where the
@@ -4656,15 +4718,15 @@ class FuncGen:
             if ret == "bool":
                 return self.i64_to_bool(self.call("i64", fn, *vals)), "bool", False
             return self.call(llty(ret), fn, *vals), ret, ret == "string"
-        if name in ("hash", "hash_hmac"):
+        if name in ("hash", "hash_hmac", "hash_hmac_hex"):
             self.argc(e, 2 if name == "hash" else 3)
             if args[0].kind != "str" or args[0].val != "sha256":
                 raise CompileError(f'{name}(): Pin has only "sha256" (MD5 and SHA-1 are broken): '
                                    f'{name}("sha256", ...)', e.line)
             if name == "hash":
                 return self.call("ptr", "@pn_hash_sha256", f"ptr {self.str_arg(e, 1)}"), "string", True
-            return self.call("ptr", "@pn_hash_hmac_sha256", f"ptr {self.str_arg(e, 1)}",
-                             f"ptr {self.str_arg(e, 2)}"), "string", True
+            fn = "@pn_hash_hmac_hex" if name == "hash_hmac_hex" else "@pn_hash_hmac_sha256"
+            return self.call("ptr", fn, f"ptr {self.str_arg(e, 1)}", f"ptr {self.str_arg(e, 2)}"), "string", True
         if name == "request_deadline":
             self.argc(e, 1)
             self.call("void", "@pn_request_deadline", f"i64 {self.int_arg(e, 0)}")
@@ -5559,6 +5621,43 @@ class FuncGen:
         if name == "json_len":
             self.argc(e, 1)
             return self.call("i64", "@pn_jget_len", f"ptr {self.str_arg(e, 0)}"), "int", False
+        if name in ("file_get_contents", "scandir", "filesize", "unlink", "mkdir"):
+            self.argc(e, 1)
+            path = self.str_arg(e, 0)
+            ret = {"file_get_contents": "string", "scandir": "list<string>", "filesize": "int"}.get(name, "void")
+            v = self.failing_call(ret, f"@pn_{name}", [f"ptr {path}"], e.line, f"{name}(...)")
+            return v, ret, is_heap(ret)
+        if name == "ws_start":
+            self.argc(e, 0)
+            self.failing_call("void", "@pn_ws_start", [], e.line, "ws_start()")
+            return None, "void", False
+        if name == "ws_send":
+            self.argc(e, 1)
+            self.failing_call("void", "@pn_ws_send", [f"ptr {self.str_arg(e, 0)}"], e.line, "ws_send(...)")
+            return None, "void", False
+        if name == "ws_receive":
+            self.argc(e, 1)
+            return self.failing_call("string", "@pn_ws_receive", [f"i64 {self.int_arg(e, 0)}"], e.line,
+                                     "ws_receive(...)"), "string", True
+        if name == "smtp_send":
+            self.argc(e, 5)
+            srv, frm = self.str_arg(e, 0), self.str_arg(e, 1)
+            lv, lt = self.borrow(args[2], "list<string>")
+            if lt != "list<string>":
+                raise CompileError(f"smtp_send() argument 3 is the recipients, a list<string>, not {lt}", e.line)
+            msg = self.str_arg(e, 3)
+            self.failing_call("void", "@pn_smtp_send", [f"ptr {srv}", f"ptr {frm}", f"ptr {lv}", f"ptr {msg}",
+                              f"i64 {self.int_arg(e, 4)}"], e.line, "smtp_send(...)")
+            return None, "void", False
+        if name == "file_put_contents":
+            self.argc(e, 2, 3)
+            path, data = self.str_arg(e, 0), self.str_arg(e, 1)
+            flags = self.int_arg(e, 2) if len(args) == 3 else "0"
+            return self.failing_call("int", "@pn_file_put_contents", [f"ptr {path}", f"ptr {data}", f"i64 {flags}"],
+                                     e.line, "file_put_contents(...)"), "int", False
+        if name in ("file_exists", "is_file", "is_dir"):
+            self.argc(e, 1)
+            return self.i64_to_bool(self.call("i64", f"@pn_{name}", f"ptr {self.str_arg(e, 0)}")), "bool", False
         if name == "read_line":
             self.argc(e, 0)
             return self.failing_call("string", "@pn_read_line", [], e.line, "read_line()"), "string", True
@@ -5656,6 +5755,10 @@ class FuncGen:
             v = self.frame_result(frame, rt)
             self.call("void", "@pn_obj_free", f"ptr {frame}")
             return v, rt, is_heap(rt)
+        if name == "flush":
+            self.argc(e, 0)
+            self.call("void", "@pn_flush")
+            return None, "void", False
         if name == "sleep_ms":
             self.argc(e, 1)
             self.call("void", "@pn_sleep", f"i64 {self.int_arg(e, 0)}")
@@ -6850,6 +6953,14 @@ def resolve_type(t, mid, imports, line, file=None):
         return key
     if t == "Error":                            # the built-in error type has the same name in every module
         return "Error"
+    if t in imports:                            # import app/Models/Product; -> Product is that file's class Product
+        target, tfile = imports[t]
+        key = f"{target}::{t}" if target else t
+        if key in CLASSES:
+            if not CLASSES[key].exported:
+                raise CompileError(f"class {t} is not exported. Write `export class {t}` in "
+                                   f"{os.path.basename(tfile)} to use it in other files", line, file)
+            return key
     near = {"integer": "int", "boolean": "bool", "double": "float", "str": "string", "array": "list<int>"}
     raise CompileError(f"unknown type '{t}'" + (f" (did you mean {near[t]}?)" if t in near else
                        " (types: int, float, bool, string, list<T>, map<K,V>, db, rows, or a class name)"), line, file)
@@ -7027,7 +7138,8 @@ def literal_src(e):
         return "true" if e.val else "false"
     if e.kind == "str":
         out = "".join({"\\": "\\\\", '"': '\\"', "$": "\\$", "\n": "\\n", "\t": "\\t", "\r": "\\r"}.get(c, c)
-                      for c in e.val)
+                      if " " <= c < "\x7f" or c in "\n\t\r" or ord(c) >= 0xA0 and not 0xD800 <= ord(c) <= 0xDFFF
+                      else "".join(f"\\x{b:02x}" for b in encode_lit(c)) for c in e.val)
         return f'"{out}"'
     if e.kind == "unary":
         return "-" + literal_src(e.e)
@@ -7157,7 +7269,10 @@ def compile_file(path, src=None):
         mid, funcs, _, table, _ = mods[file]
         for f in funcs:
             key = f.name if not mid else f"{mid}::{f.name}"
-            if key in mod.funcs or (not mid and f.name in BUILTINS) or (mid and f.name in BUILTINS):
+            if f.name in BUILTINS:
+                raise CompileError(f"{f.name}() is a built-in function of Pin, so a function cannot have that name: "
+                                   f"choose another one", f.line, file)
+            if key in mod.funcs:
                 raise CompileError(f"function {f.name}() is already defined", f.line, file)
             names = [p for _, p, _ in f.params]
             if len(set(names)) != len(names):

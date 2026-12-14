@@ -1,0 +1,12 @@
+// PHP 8's escapes in double-quoted strings: \x hex, octal, \u{...}, \e \v \f; unknown ones stay as written.
+// Every string stays valid UTF-8 (ST1): escapes may spell UTF-8 bytes ("\xc3\xa9" is é), never other bytes.
+$crlf = "\x0d\x0a";
+echo strlen($crlf), " ", ord(substr($crlf, 0, 1)), " ", ord(substr($crlf, 1, 1)), "\n";
+echo "\xc3\xa9" == "é" ? "same" : "different", " ", strlen("\xE0\xB8\x81"), " ", "\xE0\xB8\x81", "\n";
+echo strlen("\101\0\012"), " ", "\101\x42", " ", ord("\0"), " ", ord(substr("\012", 0, 1)), " ", ord("\400"), "\n";
+echo "caf\u{e9} \u{1F600} ", strlen("\u{e9}"), " ", strlen("\u{1F600}"), "\n";
+echo ord("\e"), " ", ord("\v"), " ", ord("\f"), " ", ord("\x7f"), "\n";
+echo '\x41 \u{41}', " ", "\q \xZ \u", "\n";
+$name = "Ann";
+echo "\x48i {$name}\x21", "\n";
+echo json_encode("\u{e9}\t"), "\n";

@@ -1,0 +1,14 @@
+// null values for ? placeholders on PostgreSQL: a NULL, not "" or 0
+$db = db_open(env("DATABASE_URL"));
+db_exec($db, "DROP TABLE IF EXISTS pin_null_params", []);
+db_exec($db, "CREATE TABLE pin_null_params (id bigserial PRIMARY KEY, a text, b bigint, c double precision)", []);
+?string $none = null;
+db_exec($db, "INSERT INTO pin_null_params (a, b, c) VALUES (?, ?, ?)", [$none, null, null]);
+?int $seven = 7;
+db_exec($db, "INSERT INTO pin_null_params (b) VALUES (?)", [$seven]);
+list<?float> $fs = [2.5];
+db_exec($db, "INSERT INTO pin_null_params (c) VALUES (?)", $fs);
+db_exec($db, "INSERT INTO pin_null_params (a) VALUES (?)", ["text"]);
+echo db_json($db, "SELECT a, b, c FROM pin_null_params ORDER BY id", []), "\n";
+echo db_json($db, "SELECT count(*) AS n FROM pin_null_params WHERE a IS NULL", []), "\n";
+db_exec($db, "DROP TABLE pin_null_params", []);

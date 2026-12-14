@@ -44,7 +44,7 @@ def run_example(item):
             return False, r.stderr.strip()
         if not item["run"]:
             return True, None
-        r = subprocess.run([exe], capture_output=True, text=True, timeout=30)
+        r = subprocess.run([exe], capture_output=True, text=True, timeout=30, cwd=d)   # files an example writes stay in d
         if r.returncode:
             return False, f"exit {r.returncode}: {r.stderr.strip()}"
         return True, r.stdout

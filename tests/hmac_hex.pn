@@ -1,0 +1,13 @@
+// AWS's documented presigned GET example (SigV4 query string): the signature must be aeeed9bb...f604d404
+$secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+$date = "20130524";
+$scope = $date . "/us-east-1/s3/aws4_request";
+$q = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=" . rawurlencode("AKIAIOSFODNN7EXAMPLE/" . $scope)
+   . "&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host";
+$canon = "GET\n/test.txt\n" . $q . "\nhost:examplebucket.s3.amazonaws.com\n\nhost\nUNSIGNED-PAYLOAD";
+$sts = "AWS4-HMAC-SHA256\n20130524T000000Z\n" . $scope . "\n" . hash("sha256", $canon);
+$k = hash_hmac("sha256", $date, "AWS4" . $secret);
+$k = hash_hmac_hex("sha256", "us-east-1", $k);
+$k = hash_hmac_hex("sha256", "s3", $k);
+$k = hash_hmac_hex("sha256", "aws4_request", $k);
+echo hash_hmac_hex("sha256", $sts, $k), "\n";

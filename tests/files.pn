@@ -1,0 +1,44 @@
+// Files on the local disk (design/files.md). Paths are relative to where the program runs (the repository root
+// under run_tests.py and tools/sanitize.sh); everything happens under build/files_test and is removed again.
+function code_of(string $path): string {
+    return try file_get_contents($path) catch ($e) { strval($e->code); };
+}
+
+$dir = "build/files_test/a/b";
+try mkdir($dir);
+try mkdir($dir);                                         // already there: fine (mkdir -p)
+echo is_dir($dir) ? "dir" : "no dir", " ", is_file($dir) ? "file" : "not a file", "\n";
+
+$f = $dir . "/note.txt";
+echo try file_put_contents($f, "สวัสดี\n"), " bytes\n";
+echo try file_put_contents($f, "more\n", FILE_APPEND), " bytes appended\n";
+echo try file_get_contents($f);
+echo try filesize($f), " ", file_exists($f) ? "exists" : "missing", " ", is_file($f) ? "file" : "?", "\n";
+try file_put_contents($f, "replaced");                   // replaces the whole file
+echo try file_get_contents($f), "\n";
+try file_put_contents($dir . "/a.txt", "");
+echo json_encode(try scandir($dir)), "\n";
+echo strlen(try file_get_contents($dir . "/a.txt")), "\n";
+
+// failures: the error code says what went wrong
+echo code_of("build/files_test/none"), " ", code_of($dir), " ", code_of("build/files_test\x00x"), " ", code_of(""), "\n";
+$r = try run("sh", ["-c", "printf 'ok\\377' > build/files_test/latin1.txt"], 5000);
+$e = try file_get_contents("build/files_test/latin1.txt") catch ($er) { $er->message; };
+echo $e, "\n";
+echo file_exists("build/files_test\x00x") ? "yes" : "no", " ", is_dir("") ? "yes" : "no", "\n";
+$n = try file_put_contents($dir, "x") catch ($er) { $er->code; };
+echo $n, "\n";
+$n = try file_put_contents($f, "x", 1) catch ($er) { $er->code; };
+echo $n, "\n";
+$n = try filesize("build/files_test/none") catch ($er) { $er->code; };
+echo $n, "\n";
+try { mkdir($f . "/sub"); } catch ($er) { echo "mkdir under a file: ", $er->code, "\n"; }
+try { unlink($dir); } catch ($er) { echo "unlink a directory: ", $er->code, "\n"; }
+$l = try scandir($f) catch ($er) { [strval($er->code)]; };
+echo json_encode($l), "\n";
+
+try unlink($f);
+try unlink($dir . "/a.txt");
+try unlink("build/files_test/latin1.txt");
+try { unlink($f); } catch ($er) { echo "already gone: ", $er->code, "\n"; }
+echo json_encode(try scandir($dir)), "\n";

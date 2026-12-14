@@ -51,6 +51,39 @@ semver, Linux arm64 SHA path untested (no runner). Owner decisions: release 0.9.
 tack.md Q1–Q4, closures: owner took Q1–Q3 as proposed; all four steps built (1–2 on 2026-11-09, 3–4 `use (&$x)` + escaping closures on 2026-11-10; fn values are now one pointer to a block, see closures.md "As built").
 
 
+**2026-12-13 — new direction (owner, option A): Tack gets a Laravel-shaped surface** (Laravel for Rust beta
+came out 1 Dec 2026; Pin's pitch: Laravel's conventions without learning a new language). Built on branches
+`feat/laravel-style` in pin, tack and docs: `tack new --laravel [--pg]`, `routes/api.pn` with `Route::` lines
+(read by tack, not compiled), controllers / requests / middleware / models under `app/`, `tack make:*`,
+`tack::Validator` (Laravel rule strings, 422 `{"message","errors"}`), per-method guards. Pin change: a module
+named like its exported class gives the class by its plain name (`import app/Models/Post;` → `Post`,
+`Post::find()`), in `resolve_type`. Tests: tack 67/67 incl. PostgreSQL; pin run_tests green. Design and what
+is not done: docs `design/tack.md` "Laravel style (L1)". Open: list<?string> for SQL values (models write NULL
+with CASE today), relationships, pagination, a build-checked query builder, a benchmark vs Laravel for Rust.
+Later the same day: null SQL values (list<?string> etc.), relationships and pagination built; benchmark in
+pin-language/benchmarks `laravel/` (Pin+Tack ~1.5× Laravel for Rust's req/s, 1/5 memory; its worse p99 there came from CPU contention with the
+client on the same cores + no work stealing in Pin — client on 2 CPUs: Pin's p99 is lower. Open: work stealing.
+Fixed: macOS accept burst landing on one worker, runtime/server.c).
+Then (same day, all in tack only; docs `design/tack.md` L3–L6): queues, scheduler, cache, policies, seeders,
+eager loading (L3, Pin got `flush()` and a clear error for functions named like built-ins); views as
+Twig/Jinja-style `.html` compiled at build (owner chose this over Blade and over JSX-style components); mail
+(log / http mailers, no SMTP) and many-to-many; password reset, e-mail verification, a typed query builder per
+model (SQL from literals only, so it passes Pin's G6 rule), factories. tack 81/81 incl. PostgreSQL. All local
+commits; the owner reviews and pushes. Later: whereAny (OR in parentheses), files (L7: text via multipart + a
+database disk, binary only via S3 presigned URLs because strings are UTF-8), and in Pin: PHP's \x / octal /
+\u{} escapes (non-UTF-8 result = compile error) and hash_hmac_hex() for SigV4. pin 351/351, tack 82/82.
+Then file built-ins (owner's choice, design/files.md): file_get_contents / file_put_contents (+ FILE_APPEND,
+atomic replace) / file_exists / is_file / is_dir / filesize / unlink / mkdir (-p) / scandir in runtime/files.c,
+text only (non-UTF-8 file = 415), failures via throws; tests/files.pn (also under the sanitizer); Tack's Storage
+got FILESYSTEM_DISK=local.
+Then related tables in the query builder (whereUserName / orderByUserName, built as subqueries). tack 83/83 incl. PG.
+2026-12-14 (owner: "do all of it, don't ask"): whereHas / whereDoesntHave in the builder; smtp_send() (plain SMTP
+to a relay, no TLS/AUTH, design/smtp.md; Tack MAIL_MAILER=smtp builds the MIME); WebSocket: ws_start / ws_receive /
+ws_send in server.c (text only, 1 MB, close codes 1002/1003/1007/1009, one reader task, design/websocket.md;
+tests/server/ws.pn + a Python client in run_tests.py, ASAN clean on macOS), Tack Route::ws with an Origin check.
+Open: work stealing in the scheduler; WebSocket not tried with a browser or behind a proxy; SMTP not tried
+against a real relay.
+
 **Tack M1–M6 are built** (2026-10-26 / 2026-11-08): github.com/pin-language/tack, branch `next` (its default:
 the first push; the repository is **private**), local clone ../pin-tack. M1 file routing, M2 OpenAPI 3.1 from
 the route types, M3 guards (deny by default) + API keys + sessions, M4 stream routes (SSE) + `deadline()`,
