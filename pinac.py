@@ -784,15 +784,22 @@ class Parser:
         return Node("closure", t.line, params=params, uses=uses, ret=ret, throws=throws, body=body, arrow=arrow)
 
     def args(self):
-        """( a, b, &$c )"""
+        """( a, b, &$c ) and PHP 8's named arguments ( a, status: "open", notes: "x" )"""
         self.eat("(")
         args = []
         while not self.at(")"):
+            named = None
+            if self.cur.kind == "IDENT" and self.toks[self.i + 1].kind == "OP" and self.toks[self.i + 1].val == ":":
+                named = self.eat()
+                self.eat(":")
+            elif any(a.kind == "named" for a in args):
+                raise CompileError("a positional argument cannot come after a named one", self.cur.line)
             if self.at("&"):
                 t = self.eat()
-                args.append(Node("ref", t.line, e=self.postfix()))
+                a = Node("ref", t.line, e=self.postfix())
             else:
-                args.append(self.expr())
+                a = self.expr()
+            args.append(Node("named", named.line, name=named.val, e=a) if named else a)
             if not self.accept(","):
                 break
         self.eat(")")
@@ -2910,6 +2917,9 @@ class FuncGen:
         if k == "ref":
             raise CompileError("& goes only in front of an argument of a function or method that changes it, "
                                "e.g. discount(&$order)", e.line)
+        if k == "named":
+            raise CompileError(f"named arguments ({e.name}: ...) work for functions, methods and constructors you "
+                               f"write, not here", e.line)
         raise CompileError(f"cannot use {k} here", e.line)
 
     # --- classes and paths
@@ -3124,7 +3134,35 @@ class FuncGen:
                                        f"Pass copy(...) of what they need, or read it into a variable first", line)
 
     def with_defaults(self, e, params, defaults, who):
-        """The call's arguments, with the defaults of the parameters it leaves out at the end."""
+        """The call's arguments, with the defaults of the parameters it leaves out at the end. Named arguments
+        (PHP 8: f(1, status: "open")) go to the parameter of that name; a parameter left out between them takes
+        its default. Arguments are evaluated in parameter order."""
+        if any(a.kind == "named" for a in e.args):
+            names = [pn.lstrip("$") for _, pn, _ in params]
+            pos = [a for a in e.args if a.kind != "named"]
+            if len(pos) > len(params):
+                raise CompileError(f"{who}() takes {len(params)} argument(s) but got {len(pos)} before the named ones",
+                                   e.line)
+            full = list(pos) + [None] * (len(params) - len(pos))
+            for a in e.args:
+                if a.kind != "named":
+                    continue
+                if a.name not in names:
+                    raise CompileError(f"{who}() has no parameter ${a.name} (it has: "
+                                       f"{', '.join('$' + n for n in names) or 'none'})", a.line)
+                i = names.index(a.name)
+                if full[i] is not None:
+                    raise CompileError(f"{who}(): ${a.name} is given twice", a.line)
+                full[i] = a.e
+            for i, a in enumerate(full):
+                if a is None:
+                    if defaults and defaults[i] is not None:
+                        full[i] = copy.deepcopy(defaults[i])
+                    else:
+                        raise CompileError(f"{who}() needs ${names[i]} (it has no default)", e.line)
+            kw = {k: v for k, v in e.__dict__.items() if k not in ("kind", "line")}
+            kw["args"] = full
+            return Node(e.kind, e.line, **kw)
         need = sum(1 for d in defaults if d is None) if defaults else len(params)
         if len(e.args) > len(params) or len(e.args) < need:
             want = f"{need} to {len(params)}" if need != len(params) else f"{len(params)}"
@@ -4678,6 +4716,9 @@ class FuncGen:
 
     def builtin(self, e, hint):
         name, args = e.name, e.args
+        if any(a.kind == "named" for a in args):
+            raise CompileError(f"{name}() is a built-in: pass its arguments in order (named arguments work for "
+                               f"functions, methods and constructors you write)", e.line)
         if name == "error":
             self.argc(e, 2)
             code = self.int_arg(e, 0)
@@ -7756,6 +7797,7 @@ def trusted_sql_vars(body, params, trusted_params=(), call_pieces=None):
 
 
 SQL_LITERAL_LISTS = True    # items of a literal-only list / map count as literal SQL (Tack checks for this)
+NAMED_ARGS = True           # f(1, status: "open") for functions, methods and constructors (Tack checks)
 
 
 def sql_item_ok(e, ok):
