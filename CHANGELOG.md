@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.11.0 — 2026-12-14
+
+Fixes for problems found by the first project built on Tack (pin-language/pin#7, pin-language/pin#8, pin-language/tack#3).
+
+### New
+
+- **Named arguments**, as in PHP 8, for functions, methods and constructors written in Pin:
+  `create($name, status: "closed", budget: 500)`, `new Project("x", budget: 9)`, `bump(by: 5, n: &$k)`. A
+  parameter left out takes its default; arguments are evaluated in parameter order. An unknown name, a name given
+  twice, a missing parameter without a default, a positional argument after a named one, and named arguments to
+  built-ins or closure values do not compile. Why now: with positions only, two neighbouring values of the same
+  type could swap without a compile error in a long `create(...)` (pin-language/tack#4).
+- **SQL from shared pieces** (postgres.md G6). These now count as literal SQL, so the check still rules out
+  injection:
+  - **An item of a list or map built only from literals**, for example `$cols[$i]` with
+    `$cols = ["id", "name"]`, or `$m[$k]`, `$t[$i][$j]`. The list must be written only with literals
+    (`$xs[] = ...` and `$xs[$i] = ...` included) and never changed through `foreach (... as &$v)` or `&$xs`.
+    This is what a whitelist of sortable columns needs. It also lets Tack's query builder pick a column and an
+    operator by number: a 60-column model went from 853 `elseif` lines to 5.
+  - **A call to a function that returns only literals**, its own literal-only variables, its string parameters
+    and other such calls, when every string argument at the call is literal too. SQL that several queries share
+    can be written once instead of being moved into database views.
+  - **A ternary of literal pieces**: `$desc ? " DESC" : ""`.
+  - The connection-setting check (`PRAGMA`, `SET ...`) also reads these pieces.
+
+### Fixes
+
+- **Long `if` / `elseif` chains** no longer stop the compiler. About 490 branches used to hit Python's recursion
+  limit; generated code (Tack's query builder on wide tables) reached that. The parser and the codegen now walk a
+  chain in a loop and give the same IR as before. The compiler's entry points run on a thread with a 512 MB stack
+  and a recursion limit of 200,000, for the AST walks that still recurse. Chains of 3,000 and 20,000 branches were
+  checked.
+
 ## 0.10.0 — 2026-12-14
 
 What the Laravel-style Tack framework needed (pin-language/tack), plus fixes found by new fuzzers and by trying

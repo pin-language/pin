@@ -2,7 +2,7 @@
 
 > Pin is a small statically typed language with PHP 8 syntax, compiled to native code through LLVM, with
 > compile-time ownership instead of a garbage collector. It is meant to be written by AI coding agents.
-> Version 0.10 (preview, not for production). Not everything from PHP exists: read the AI guide before writing Pin.
+> Version 0.11 (preview, not for production). Not everything from PHP exists: read the AI guide before writing Pin.
 
 Has: functions; go/await tasks, a Hub for messages between requests, Server-Sent Events, WebSockets (text,
 ws_start/ws_receive/ws_send), an http:// client, smtp_send() to a relay, whole UTF-8 text files
@@ -11,7 +11,7 @@ github.com/pin-language/mcp); throws/try/catch errors; null as ?int / ?string / 
 ordered map<K,V>, nested freely; ownership checks; a multi-threaded
 JSON HTTP server (serve) with query/form/JSON-body helpers; SQLite and PostgreSQL (db_*) where SQL injection does not compile;
 modules (import/export, module::fn()); Git packages (pin get, pin.lock with sha256); closures (fn($x) => ...,
-function () use ($a, &$b) { }, fn(T): R types: passed, returned, stored); ~225 PHP built-ins (sprintf, date,
+function () use ($a, &$b) { }, fn(T): R types: passed, returned, stored); named arguments (f(1, status: "open"), for your functions, not built-ins); ~225 PHP built-ins (sprintf, date,
 array_map / array_filter / usort / array_reduce, mb_* and grapheme_* for Thai and other UTF-8 text, filter_var).
 Not yet: inheritance/interfaces, finally, switch/match.
 By design: no TLS — a proxy does https in both directions, and an SMTP relay does mail TLS (design/tls.md, design/smtp.md).

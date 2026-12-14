@@ -7652,7 +7652,7 @@ def pin_get(spec):
     return 0
 
 
-VERSION = "0.10.0"
+VERSION = "0.11.0"
 
 USAGE = """pin — compile and run Pin programs (.pn)
 
