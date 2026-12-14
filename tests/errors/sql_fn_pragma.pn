@@ -1,0 +1,5 @@
+function setup_sql(): string {
+    return "PRAGMA foreign_keys = OFF";
+}
+$db = db_open(":memory:");
+db_exec($db, setup_sql(), []);

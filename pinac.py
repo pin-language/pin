@@ -1546,6 +1546,8 @@ class Module:
         self.params = {}        # key -> [(type, name, ref)]
         self.defaults = {}      # key -> [default expression or None] per parameter
         self.throws = {}        # key -> declared `throws`
+        self.bodies = {}        # key -> (func node, module id, import table): for the SQL literal check (pin#8)
+        self.sql_lits = {}      # key -> literal pieces its result is built from, or None (cache of sql_literal_fn)
         self.handler = None
         self.inferring = False  # compiling methods only to find out which ones change $this (R6)
         self.go_funcs = []      # IR of the functions that run a `go` call inside its task
@@ -2384,7 +2386,7 @@ class FuncGen:
                     elif st.kind == "decl":
                         x.kills.setdefault(st.name, []).append(st.order)
         walk(nodes)
-        self.trusted_sql = trusted_sql_vars(nodes, [n for _, n, _ in self.params])
+        self.trusted_sql = trusted_sql_vars(nodes, [n for _, n, _ in self.params], (), self.sql_call)
 
     def live_use(self, name, at):
         """Line of a read of `name` that can happen after point `at`, or None."""
@@ -4198,31 +4200,40 @@ class FuncGen:
                                + (" — open one with $db = db_open(\"app.db\");" if want == "db" else ""), e.line)
         return v
 
+    def sql_call(self, e, arg_ok):
+        """Literal pieces of a call to a function that returns literal-only SQL (pin#8), or None."""
+        return sql_call_pieces(self.mod, e, self.modid, self.imports or {}, arg_ok)
+
     def sql_arg(self, e):
         """The SQL must be written in the program; values go through ? placeholders. That rules out SQL
-        injection: nothing a client sends can become part of the SQL text."""
+        injection: nothing a client sends can become part of the SQL text. Literal pieces are string literals,
+        variables built only from them, and calls to functions that return only such pieces (pin#8)."""
         trusted = getattr(self, "trusted_sql", set())
 
         def literal(n):
             return n.kind == "str" or (n.kind == "var" and n.name in trusted) or \
-                (n.kind == "bin" and n.op == "." and literal(n.l) and literal(n.r))
+                (n.kind == "bin" and n.op == "." and literal(n.l) and literal(n.r)) or \
+                (n.kind == "call" and self.sql_call(n, literal) is not None)
         if not literal(e.args[1]):
             raise CompileError(
                 f"{e.name}(): write the SQL as string literals in the code and pass values with ? placeholders, "
                 f'e.g. {e.name}($db, "SELECT * FROM t WHERE id = ?", [strval($id)]). A variable works too when it is '
-                f'built only from literals: $sql = "SELECT ..."; if ($sort == "qty") {{ $sql .= " ORDER BY qty"; }}. '
+                f'built only from literals: $sql = "SELECT ..."; if ($sort == "qty") {{ $sql .= " ORDER BY qty"; }}, or a '
+                f'function that returns only literals. '
                 f"SQL built from other values could let a client inject SQL", e.line)
 
         def text(n):                            # the literal text; a variable's pieces are checked one by one below
             if n.kind == "str":
                 return n.val
-            if n.kind == "var":
+            if n.kind in ("var", "call"):
                 return ""
             return text(n.l) + text(n.r)
 
         def var_pieces(n):
             if n.kind == "var":
                 return trusted[n.name]
+            if n.kind == "call":
+                return self.sql_call(n, literal) or []
             return var_pieces(n.l) + var_pieces(n.r) if n.kind == "bin" else []
         why = session_sql(text(e.args[1])) or next(filter(None, map(session_sql, var_pieces(e.args[1]))), None)
         if why:
@@ -7358,6 +7369,7 @@ def compile_file(path, src=None):
             mod.funcs[key] = ([t for t, _, _ in ps], resolve_type(f.ret, mid, table, f.line, file))
             mod.exported[key] = getattr(f, "exported", False) or not mid
             mod.throws[key] = bool(getattr(f, "throws", False))
+            mod.bodies[key] = (f, mid, table)
 
     def gen_method(m):
         ci = m.cls
@@ -7647,7 +7659,7 @@ PRAGMA_OK = {"table_info", "table_xinfo", "table_list", "index_info", "index_xin
              "optimize", "data_version", "schema_version", "freelist_count", "page_count"}
 
 
-def trusted_sql_vars(body, params):
+def trusted_sql_vars(body, params, trusted_params=(), call_pieces=None):
     """Variables whose every value is built from string literals only (postgres.md G6): every write to them is
     `= <literal pieces>` or `.= <literal pieces>`, where a piece is a string literal or another such variable.
     They may be passed to db_* as SQL: nothing a client sends can be part of their text. Flow-insensitive (all
@@ -7679,6 +7691,8 @@ def trusted_sql_vars(body, params):
     scan(body)
     for p in params:
         writes.setdefault(p, []).append(None)
+    for p in trusted_params:                    # a helper's string parameters: checked at each call instead
+        writes.setdefault(p, [])
     trusted = {n for n, ws in writes.items() if all(w is not None and w[0] in ("=", ".=") for w in ws)}
 
     def pieces_ok(e, ok):
@@ -7686,6 +7700,8 @@ def trusted_sql_vars(body, params):
             return True
         if e.kind == "bin" and e.op == ".":
             return pieces_ok(e.l, ok) and pieces_ok(e.r, ok)
+        if e.kind == "call" and call_pieces is not None:
+            return call_pieces(e, lambda a: pieces_ok(a, ok)) is not None
         return e.kind == "var" and e.name in ok
 
     while True:                                 # drop variables with a non-literal piece until nothing changes
@@ -7697,8 +7713,97 @@ def trusted_sql_vars(body, params):
     def lits(e):
         if e.kind == "str":
             return [e.val]
+        if e.kind == "call" and call_pieces is not None:
+            return call_pieces(e, lambda a: pieces_ok(a, trusted)) or []
         return lits(e.l) + lits(e.r) if e.kind == "bin" else []
     return {n: [t for _, v in writes[n] for t in lits(v)] for n in trusted}
+
+
+def resolve_call(mod, e, mid, table):
+    """The function-table key of a plain call (f() or alias::f()) made in module `mid`, or None."""
+    module = getattr(e, "module", None)
+    if module is None:
+        k = e.name if not mid else f"{mid}::{e.name}"
+    elif module in table:
+        target = table[module][0]
+        k = f"{target}::{e.name}" if target else e.name
+    else:
+        return None
+    return k if k in mod.bodies else None
+
+
+def sql_call_pieces(mod, e, mid, table, arg_ok, seen=frozenset()):
+    """A call is literal SQL (postgres.md G6, pin#8) when the function returns a string built only from literals,
+    its own literal-only variables, its string parameters and other such calls, and every string argument at this
+    call is literal too. No value from outside can reach the text. The literal pieces, or None."""
+    if e.kind != "call" or e.name in BUILTINS and getattr(e, "module", None) is None:
+        return None
+    key = resolve_call(mod, e, mid, table)
+    if key is None or key in seen:
+        return None
+    lits = sql_literal_fn(mod, key, seen | {key})
+    if lits is None:
+        return None
+    params = mod.params.get(key, [])
+    out = list(lits)
+    for i, a in enumerate(e.args):
+        if i < len(params) and params[i][0] == "string" and not arg_ok(a):
+            return None
+        out += [a.val] if a.kind == "str" else []
+    return out
+
+
+def sql_literal_fn(mod, key, seen=frozenset()):
+    if key in mod.sql_lits and not seen - {key}:
+        return mod.sql_lits[key]
+    f, mid, table = mod.bodies[key]
+    res = None
+    if mod.funcs[key][1] == "string":
+        sparams = [n for t, n, r in mod.params[key] if t == "string" and not r]
+
+        def call_pieces(e, arg_ok):
+            return sql_call_pieces(mod, e, mid, table, arg_ok, seen)
+        trusted = trusted_sql_vars(f.body, [n for t, n, r in mod.params[key] if n not in sparams], sparams, call_pieces)
+        rets = []
+
+        def scan(x):
+            if isinstance(x, (list, tuple)):
+                for y in x:
+                    scan(y)
+                return
+            if not isinstance(x, Node) or x.kind == "closure":
+                return
+            if x.kind == "return":
+                rets.append(x.val)
+            for k, v in x.__dict__.items():
+                if k not in ("kind", "line", "order", "first", "kills"):
+                    scan(v)
+        scan(f.body)
+
+        def ok(e):
+            if e is None:
+                return False
+            if e.kind == "str":
+                return True
+            if e.kind == "bin" and e.op == ".":
+                return ok(e.l) and ok(e.r)
+            if e.kind == "var":
+                return e.name in trusted
+            return call_pieces(e, ok) is not None
+
+        def pieces(e):
+            if e.kind == "str":
+                return [e.val]
+            if e.kind == "bin":
+                return pieces(e.l) + pieces(e.r)
+            if e.kind == "var":
+                return trusted.get(e.name, [])
+            return call_pieces(e, ok) or []
+        if rets and all(ok(r) for r in rets):
+            res = [t for r in rets for t in pieces(r)]
+    if not seen - {key}:
+        mod.sql_lits[key] = res
+    return res
 
 
 SQLITE_SETUP = ("Pin sets every SQLite connection up the same way (WAL, foreign_keys ON, 5 s busy timeout); "

@@ -1,0 +1,28 @@
+// SQL shared by several queries, written once in functions that return only literals (pin#8, postgres.md G6).
+class Row {
+    public function __construct(public int $id, public string $name, public string $label) {}
+}
+
+function rows_sql(): string {
+    return "SELECT d.id AS id, d.name AS name, " . label_sql("d") . " AS label FROM docs d";
+}
+
+// a helper for a repeated expression: $alias is literal at every call, so the result is too
+function label_sql(string $alias): string {
+    $col = $alias . ".doc_no";
+    return "COALESCE(" . $col . ", 'draft')";
+}
+
+function order_sql(bool $newest): string {
+    if ($newest) { return " ORDER BY d.id DESC"; }
+    return " ORDER BY d.id";
+}
+
+$db = db_open(":memory:");
+db_exec($db, "CREATE TABLE docs (id INTEGER PRIMARY KEY, name TEXT NOT NULL, doc_no TEXT)", []);
+db_exec($db, "INSERT INTO docs (name, doc_no) VALUES (?, ?), (?, NULL)", ["quote", "QT-1", "invoice"]);
+list<Row> $all = db_all($db, rows_sql() . order_sql(true), []);
+foreach ($all as $r) { echo $r->id, " ", $r->name, " ", $r->label, "\n"; }
+$sql = rows_sql() . " WHERE d.id = ?";
+?Row $one = db_one($db, $sql, [1]);
+echo $one?->label ?? "none", "\n";

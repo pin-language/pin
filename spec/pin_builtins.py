@@ -703,8 +703,10 @@ f("db_exec", D, "db_exec(db $db, string $sql, list $params): int",
   SETUP + r'''echo db_exec($db, "INSERT INTO items (name, qty) VALUES (?, ?)", ["tea", "2"]), " ";
 echo db_exec($db, "INSERT INTO items (name, qty) VALUES (?, ?)", ["tea", "5"]), " ", db_error($db), "\n";''',
   ["The SQL must be a string literal in your code; every value goes in a `?` placeholder and in the list "
-   "(`list<string>`, `list<int>` or `list<float>`). SQL built from variables does not compile, so a client "
-   "cannot inject SQL.",
+   "(`list<string>`, `list<int>` or `list<float>`). SQL built from other values does not compile, so a client "
+   "cannot inject SQL. Literal pieces may also come from a variable built only from literals, or from a "
+   "function that returns only literals (its string parameters count when the call passes literals): SQL that "
+   "several queries share can be written once.",
    "A value may be null — `[$name, null]`, a `?string` / `?int` / `?float` variable, or a `list<?string>` — and is "
    "then SQL NULL (on SQLite and PostgreSQL alike).",
    "Returns -1 when a constraint (UNIQUE, NOT NULL, CHECK, FOREIGN KEY) refuses the change — `db_error($db)` "

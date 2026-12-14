@@ -1,0 +1,6 @@
+function table_sql(int $n): string {
+    if ($n > 0) { return "SELECT * FROM t"; }
+    return "SELECT * FROM t" . strval($n);      // not a literal piece
+}
+$db = db_open(":memory:");
+echo db_json($db, table_sql(1), []), "\n";
