@@ -530,18 +530,29 @@ class Parser:
         return s
 
     def if_(self):
-        line = self.eat("if").line
-        self.eat("(")
-        cond = self.expr()
-        self.eat(")")
-        then = self.statement()
-        els = None
-        if self.at("elseif", "IDENT"):
-            self.toks[self.i] = Tok("IDENT", "if", self.cur.line)
-            els = self.if_()
-        elif self.accept("else"):
-            els = self.if_() if self.at("if", "IDENT") else self.statement()
-        return Node("if", line, cond=cond, then=then, els=els)
+        """if / elseif / else if / else. A chain is read in a loop (each elseif becomes the els of the one
+        before), not by recursion: generated code can have chains of thousands of branches (pin#7)."""
+        first = last = None
+        while True:
+            line = self.eat("if").line
+            self.eat("(")
+            cond = self.expr()
+            self.eat(")")
+            then = self.statement()
+            node = Node("if", line, cond=cond, then=then, els=None)
+            if last is None:
+                first = node
+            else:
+                last.els = node
+            last = node
+            if self.at("elseif", "IDENT"):
+                self.toks[self.i] = Tok("IDENT", "if", self.cur.line)
+                continue
+            if self.accept("else"):
+                if self.at("if", "IDENT"):
+                    continue
+                last.els = self.statement()
+            return first
 
     def simple(self):
         t = self.cur
@@ -6586,25 +6597,40 @@ class FuncGen:
         return v
 
     def if_(self, s):
-        yes, no = self.null_facts(s.cond)
-        v = self.cond(s.cond)
-        then, els, end = self.newlabel("then"), self.newlabel("else"), self.newlabel("endif")
-        self.emit(f"br i1 {v}, label %{then}, label %{els}")
-        start = self.flow
-        self.flow = start.copy()
-        self.flow.nonnull |= yes
-        self.place_label(then)
-        self.stmt(s.then)
-        then_flow = self.flow
-        if not self.term:
-            self.emit(f"br label %{end}")
-        self.flow = start.copy()
-        self.flow.nonnull |= no
-        self.place_label(els)
-        if s.els:
-            self.stmt(s.els)
-        self.place_label(end)
-        self.flow = Flow.merge([then_flow, self.flow], start)
+        """An if / elseif chain, walked in a loop rather than by recursion (pin#7). The result is the same as
+        compiling each elseif as an if nested in the else before it: the same labels in the same order, and
+        merging every branch's flow at once equals merging them pairwise (Flow.merge only intersects and unites)."""
+        branch_flows, ends, first_start, node = [], [], None, s
+        while True:
+            if node is not s:
+                self.at = getattr(node, "order", self.at)     # as stmt() does for the nested if
+            yes, no = self.null_facts(node.cond)
+            v = self.cond(node.cond)
+            then, els, end = self.newlabel("then"), self.newlabel("else"), self.newlabel("endif")
+            self.emit(f"br i1 {v}, label %{then}, label %{els}")
+            start = self.flow
+            if first_start is None:
+                first_start = start
+            self.flow = start.copy()
+            self.flow.nonnull |= yes
+            self.place_label(then)
+            self.stmt(node.then)
+            branch_flows.append(self.flow)
+            if not self.term:
+                self.emit(f"br label %{end}")
+            ends.append(end)
+            self.flow = start.copy()
+            self.flow.nonnull |= no
+            self.place_label(els)
+            if node.els is not None and node.els.kind == "if":
+                node = node.els
+                continue
+            if node.els:
+                self.stmt(node.els)
+            break
+        for end in reversed(ends):
+            self.place_label(end)
+        self.flow = Flow.merge(branch_flows + [self.flow], first_start)
 
     def loop(self, cond, step, body, node):
         head, bodyl, stepl, end = (self.newlabel(x) for x in ("loop", "body", "step", "endloop"))
@@ -6888,6 +6914,49 @@ TBAA = """
 """
 
 
+
+# ----------------------------------------------------------------------------- deep programs
+# The parser and the if/elseif codegen walk long chains in loops, but several AST walks still recurse once per
+# nesting level, and generated code (Tack's query builders) can nest an elseif chain thousands deep. Python's
+# default limit (1000 frames) failed at ~490 branches (pin#7). So the entry points run on a thread with a large
+# stack and a high recursion limit; a program has to nest about 50,000 levels before that limit is reached.
+import threading
+_DEEP_STACK = 512 * 1024 * 1024
+_DEEP_LIMIT = 200000
+_deep_local = threading.local()
+
+
+def deep(fn):
+    def run(*args, **kwargs):
+        if getattr(_deep_local, "inside", False):
+            return fn(*args, **kwargs)
+        box = {}
+
+        def body():
+            _deep_local.inside = True
+            try:
+                box["r"] = fn(*args, **kwargs)
+            except BaseException as e:      # handed to the caller's thread unchanged
+                box["e"] = e
+        old_size = threading.stack_size()
+        old_limit = sys.getrecursionlimit()
+        threading.stack_size(_DEEP_STACK)
+        sys.setrecursionlimit(max(old_limit, _DEEP_LIMIT))
+        try:
+            t = threading.Thread(target=body, daemon=True)   # Ctrl-C still ends the process
+            t.start()
+            t.join()
+        finally:
+            threading.stack_size(old_size)
+            sys.setrecursionlimit(old_limit)
+        if "e" in box:
+            raise box["e"]
+        return box.get("r")
+    run.__name__, run.__doc__, run.__wrapped__ = fn.__name__, fn.__doc__, fn
+    return run
+
+
+@deep
 def parse_file(path, src=None):
     try:
         src = read_source(path) if src is None else src
@@ -7169,6 +7238,7 @@ def decoder_types(t, seen=None):
     return seen
 
 
+@deep
 def compile_file(path, src=None):
     """Compile the program whose main file is `path`, with every module it imports, into one LLVM module."""
     main_path = os.path.abspath(path)
@@ -7717,6 +7787,7 @@ def link(ir, out):
 SUBCOMMANDS = ("run", "build", "check", "get", "version", "-v", "--version", "help", "-h", "--help")
 
 
+@deep
 def cli(argv, default_run=False):
     """default_run: the `pin` command runs `pin FILE.pn` like `python file.py`; plain `pinac.py FILE.pn`
     keeps its old meaning (compile only), which the tests rely on."""

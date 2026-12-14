@@ -132,6 +132,19 @@ for src in sorted(glob.glob(os.path.join(ROOT, "tests", "errors", "*.pn"))):
 for ll in glob.glob(os.path.join(ROOT, "tests", "**", "*.ll"), recursive=True):
     os.remove(ll)
 
+print("deep programs (pin#7: an if / elseif chain of 3,000 branches, as generated code can have)")
+if True:
+    src = ["function pick(int $c): string {", '    $s = "";', '    if ($c == 0) { $s = "0";']
+    src += [f'    }} elseif ($c == {i}) {{ $s = "{i}";' for i in range(1, 3000)]
+    src += ["    }", "    return $s;", "}", 'echo pick(0), " ", pick(1500), " ", pick(2999), " [", pick(5000), "]\\n";']
+    deep_src = os.path.join(BUILD, "deep_elseif.pn")
+    with open(deep_src, "w") as f:
+        f.write("\n".join(src) + "\n")
+    db_ = build(deep_src, os.path.join(BUILD, "deep_elseif"))
+    dr = run(os.path.join(BUILD, "deep_elseif")) if not db_.returncode else db_
+    (ok if not db_.returncode and dr.stdout == "0 1500 2999 []\n" else lambda n: fail(n, (dr.stdout + dr.stderr)[-300:]))(
+        "3,000-branch elseif chain compiles and picks the right branch")
+
 print("pin --json (machine-readable errors for tools and AI agents)")
 import json  # noqa: E402
 PIN = [sys.executable, os.path.join(ROOT, "pin")]
