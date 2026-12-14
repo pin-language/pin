@@ -4214,7 +4214,8 @@ class FuncGen:
             return n.kind == "str" or (n.kind == "var" and n.name in trusted) or \
                 (n.kind == "bin" and n.op == "." and literal(n.l) and literal(n.r)) or \
                 (n.kind == "call" and self.sql_call(n, literal) is not None) or \
-                (n.kind == "index" and sql_item_ok(n, trusted))
+                (n.kind == "index" and sql_item_ok(n, trusted)) or \
+                (n.kind == "ternary" and n.a is not None and literal(n.a) and literal(n.b))
         if not literal(e.args[1]):
             raise CompileError(
                 f"{e.name}(): write the SQL as string literals in the code and pass values with ? placeholders, "
@@ -4227,7 +4228,7 @@ class FuncGen:
         def text(n):                            # the literal text; a variable's pieces are checked one by one below
             if n.kind == "str":
                 return n.val
-            if n.kind in ("var", "call", "index"):
+            if n.kind in ("var", "call", "index", "ternary"):
                 return ""
             return text(n.l) + text(n.r)
 
@@ -4240,6 +4241,8 @@ class FuncGen:
                 while n.kind == "index":
                     n = n.seq
                 return trusted.get(n.name, []) if n.kind == "var" else []
+            if n.kind == "ternary":
+                return [text(n.a) + "".join(var_pieces(n.a)), text(n.b) + "".join(var_pieces(n.b))]
             return var_pieces(n.l) + var_pieces(n.r) if n.kind == "bin" else []
         why = session_sql(text(e.args[1])) or next(filter(None, map(session_sql, var_pieces(e.args[1]))), None)
         if why:
@@ -7720,6 +7723,8 @@ def trusted_sql_vars(body, params, trusted_params=(), call_pieces=None):
             return all(pieces_ok(v, ok) for _, v in e.pairs)
         if e.kind == "index":
             return sql_item_ok(e, ok)
+        if e.kind == "ternary" and e.a is not None:     # $desc ? " DESC" : "": either side is literal
+            return pieces_ok(e.a, ok) and pieces_ok(e.b, ok)
         if e.kind == "bin" and e.op == ".":
             return pieces_ok(e.l, ok) and pieces_ok(e.r, ok)
         if e.kind == "call" and call_pieces is not None:
@@ -7735,6 +7740,8 @@ def trusted_sql_vars(body, params, trusted_params=(), call_pieces=None):
     def lits(e):
         if e.kind == "str":
             return [e.val]
+        if e.kind == "ternary" and e.a is not None:
+            return lits(e.a) + lits(e.b)
         if e.kind == "listlit":
             return [t for i in e.items for t in lits(i)]
         if e.kind == "maplit":
@@ -7831,6 +7838,8 @@ def sql_literal_fn(mod, key, seen=frozenset()):
                 return e.name in trusted
             if e.kind == "index":
                 return sql_item_ok(e, trusted)
+            if e.kind == "ternary" and e.a is not None:
+                return ok(e.a) and ok(e.b)
             return call_pieces(e, ok) is not None
 
         def pieces(e):
@@ -7844,6 +7853,8 @@ def sql_literal_fn(mod, key, seen=frozenset()):
                 while e.kind == "index":
                     e = e.seq
                 return trusted.get(e.name, []) if e.kind == "var" else []
+            if e.kind == "ternary" and e.a is not None:
+                return pieces(e.a) + pieces(e.b)
             return call_pieces(e, ok) or []
         if rets and all(ok(r) for r in rets):
             res = [t for r in rets for t in pieces(r)]

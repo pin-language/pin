@@ -8,8 +8,7 @@ function sorted(db $db, string $sort, bool $desc): list<Doc> {
     $columns = ["name" => "name", "views" => "views", "newest" => "id"];   // the whitelist
     $order = "name";
     if (array_key_exists($sort, $columns)) { $order = $columns[$sort]; }
-    $sql = "SELECT id, name, views FROM docs ORDER BY " . $order;
-    if ($desc) { $sql .= " DESC"; }
+    $sql = "SELECT id, name, views FROM docs ORDER BY " . $order . ($desc ? " DESC" : "");   // either side is literal
     return db_all($db, $sql, []);
 }
 

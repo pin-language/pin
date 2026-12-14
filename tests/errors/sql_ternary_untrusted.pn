@@ -1,0 +1,6 @@
+function handle(string $method, string $path, string $body): string throws {
+    $db = db_open(":memory:");
+    $dir = query_param($path, "dir");
+    return db_json($db, "SELECT * FROM t ORDER BY id " . ($dir == "" ? "ASC" : $dir), []);   // one side is the client's
+}
+serve(8080, "handle");
