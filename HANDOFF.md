@@ -1,4 +1,12 @@
-# HANDOFF — state as of 2026-11-13 (0.9.0 released 2026-11-12)
+# HANDOFF — state as of 2026-12-14 (0.10.0 released 2026-12-14)
+
+**0.10.0 is released** (2026-12-14, the owner asked for it): pin-language/pin#6 and pin-language/docs#5 merged into
+`release/v0.1.0`, with annotated tags `v0.10.0` on the merge commits (pin `1eaff75`, docs `d30c170`). CI passed on
+macOS and Ubuntu, including the sanitizers and the Linux leak check. Contents: WebSocket, `smtp_send`, text files,
+escapes, `hash_hmac_hex`, `flush`, class-named modules, SQL NULL, plus the security fixes since 0.9.0 (CHANGELOG).
+The README still says "do not use it in production yet": changing that is the owner's call. No GitHub Release page
+or announcement (owner's steps). Tack (private) has no tags; its default branch is now `main`, kept equal to `next`.
+
 
 ## 0. Next session (updated 2026-11-13)
 
