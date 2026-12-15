@@ -236,6 +236,20 @@ r = pin("main.pn")
 pin("get", "example.com/acme/strutil@v1.1.0")
 r = pin("main.pn")
 (ok if r.stdout == "<hi pin>\n" else lambda n: fail(n, r.stdout + r.stderr))("pin get v1.1.0 moves the lock")
+r = pin("vendor")
+venv = dict(genv, PIN_CACHE=os.path.join(pk, "no-cache"), PIN_GIT_BASE="file:///nonexistent")
+r2 = subprocess.run(PIN + ["main.pn"], cwd=proj, capture_output=True, text=True, env=venv)
+(ok if r.returncode == 0 and r2.stdout == "<hi pin>\n" and not os.path.exists(os.path.join(pk, "no-cache"))
+ else lambda n: fail(n, r.stderr + r2.stdout + r2.stderr))("pin vendor: builds from vendor/ with no cache and no download")
+vend = glob.glob(os.path.join(proj, "vendor", "example.com", "acme", "strutil@*", "inner", "helper.pn"))[0]
+open(vend, "a").write("// edited\n")
+r = subprocess.run(PIN + ["main.pn"], cwd=proj, capture_output=True, text=True, env=venv)
+(ok if r.returncode == 1 and "run  pin vendor  again" in r.stderr else lambda n: fail(n, r.stdout + r.stderr))(
+    "an edited vendor/ copy does not build")
+pin("get", "example.com/acme/strutil@v1.0.0")
+r = pin("vendor")
+(ok if len(glob.glob(os.path.join(proj, "vendor", "example.com", "acme", "strutil@*"))) == 1
+ else lambda n: fail(n, r.stdout + r.stderr))("pin vendor after pin get keeps only the locked version")
 
 print("examples (examples/*.pn: must compile; programs without serve() must run and exit 0)")
 for src in sorted(glob.glob(os.path.join(ROOT, "examples", "*.pn"))):

@@ -7618,11 +7618,13 @@ def module_id(file, main_path, import_path):
 def import_root(from_file, main_path):
     """Local import paths start at the project folder (the main file's folder), whichever file imports them,
     so `import posts;` means the same file everywhere. Inside a package they start at the package's root."""
-    cache = os.path.abspath(cache_root())
     f = os.path.abspath(from_file)
-    if f.startswith(cache + os.sep):
-        parts = os.path.relpath(f, cache).split(os.sep)
-        return os.path.join(cache, *parts[:3])          # host/owner/repo@commit
+    lock = find_lock(os.path.dirname(os.path.abspath(main_path)))
+    roots = [os.path.abspath(cache_root())] + ([os.path.join(os.path.dirname(lock), "vendor")] if lock else [])
+    for root in roots:
+        if f.startswith(root + os.sep):
+            parts = os.path.relpath(f, root).split(os.sep)
+            return os.path.join(root, *parts[:3])       # host/owner/repo@commit
     return os.path.dirname(os.path.abspath(main_path))
 
 
@@ -7733,15 +7735,17 @@ def package_file(path, main_path, line, from_file):
     entry = read_lock(lock).get(repo)
     if not entry:
         raise CompileError(f"import {path}: {repo} is not in pin.lock. Run:  pin get {repo}@<version>", line, from_file)
-    d = os.path.join(cache_root(), f"{repo}@{entry['commit']}")
+    vendored = os.path.join(os.path.dirname(lock), "vendor", f"{repo}@{entry['commit']}")   # pin vendor
+    d = vendored if os.path.isdir(vendored) else os.path.join(cache_root(), f"{repo}@{entry['commit']}")
     if not os.path.isdir(d):
         commit, d = fetch_package(repo, entry["commit"])
     got = package_hash(d)
     if got != entry["hash"]:
         raise CompileError(f"{repo}: the code does not match pin.lock ({entry['hash']}, found {got}). The "
                            f"package changed after it was locked, so it is not built. To get the locked code "
-                           f"back, delete {d} (it is downloaded again). Run  pin get {repo}@<version>  only "
-                           f"after reading what changed", line, from_file)
+                           f"back, " + ("run  pin vendor  again (vendor/ is a copy of the locked code)" if
+                                        d == vendored else f"delete {d} (it is downloaded again)") +
+                           f". Run  pin get {repo}@<version>  only after reading what changed", line, from_file)
     f = os.path.join(d, rest + ".pn")
     if not os.path.isfile(f):
         raise CompileError(f"import {path}: {repo} has no {rest}.pn", line, from_file)
@@ -7767,6 +7771,40 @@ def pin_get(spec):
     return 0
 
 
+def pin_vendor():
+    """pin vendor: copy every package in ./pin.lock into vendor/<repo>@<commit>/ next to it. Builds use that copy
+    first (no download: containers, CI and private repositories without credentials), and still check it against
+    the sha256 in pin.lock, so an edited copy does not build. Older copies of the same package are removed."""
+    import shutil
+    lock = find_lock(os.getcwd())
+    if not lock:
+        print("error: no pin.lock here or above (pin get adds packages to it)", file=sys.stderr)
+        return 1
+    vendor = os.path.join(os.path.dirname(lock), "vendor")
+    for repo, e in sorted(read_lock(lock).items()):
+        src = os.path.join(cache_root(), f"{repo}@{e['commit']}")
+        try:
+            if not os.path.isdir(src):
+                _, src = fetch_package(repo, e["commit"])
+        except CompileError as err:
+            print(f"error: {err.msg}", file=sys.stderr)
+            return 1
+        if package_hash(src) != e["hash"]:
+            print(f"error: {repo}: the downloaded code does not match pin.lock; not vendored", file=sys.stderr)
+            return 1
+        host_owner = os.path.join(vendor, *repo.split("/")[:2])
+        name = repo.split("/")[2]
+        if os.path.isdir(host_owner):
+            for old in os.listdir(host_owner):
+                if old.startswith(name + "@") and old != f"{name}@{e['commit']}":
+                    shutil.rmtree(os.path.join(host_owner, old))
+        dest = os.path.join(vendor, f"{repo}@{e['commit']}")
+        if not os.path.isdir(dest):
+            shutil.copytree(src, dest, ignore=shutil.ignore_patterns(".git"))
+        print(f"{repo} {e['commit'][:12]} -> {os.path.relpath(dest)}")
+    return 0
+
+
 VERSION = "0.11.0"
 
 USAGE = """pin — compile and run Pin programs (.pn)
@@ -7776,6 +7814,7 @@ USAGE = """pin — compile and run Pin programs (.pn)
   pin build FILE.pn [-o OUT] compile to a native binary (default: FILE without .pn)
   pin check FILE.pn          type- and ownership-check only, no binary
   pin get HOST/OWNER/REPO[@VERSION]  add a package to ./pin.lock (then: import host/owner/repo/module;)
+  pin vendor                 copy the locked packages into ./vendor (builds use it first: no download needed)
   pin version                (also -v, --version)
 
   --json                     errors as JSON lines on stdout: {"file","line","severity","message"}
@@ -8110,7 +8149,7 @@ def link(ir, out):
         sys.exit(2)
 
 
-SUBCOMMANDS = ("run", "build", "check", "get", "version", "-v", "--version", "help", "-h", "--help")
+SUBCOMMANDS = ("run", "build", "check", "get", "vendor", "version", "-v", "--version", "help", "-h", "--help")
 
 
 @deep
@@ -8135,6 +8174,8 @@ def cli(argv, default_run=False):
         if cmd in ("version", "-v", "--version"):
             print(f"pin {VERSION}")
             return 0
+        if cmd == "vendor":
+            return pin_vendor()
         if not rest:
             print(USAGE, file=sys.stderr)
             return 2
