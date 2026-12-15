@@ -794,6 +794,9 @@ foreach ($items as $i) { echo $i->name, " ", $i->qty ?? 0, "\n"; }''',
   ["The class comes from where the value goes: `list<Item> $xs = db_all(...)` or `return db_all(...)` from a "
    "function declared `: list<Item>`. Column names are the constructor's parameters (or the public properties); "
    "`?T` and parameters with a default may be missing, NULL gives null.",
+   "A property that is not a constructor parameter keeps its default: `public list<int> $followed_by = [];` "
+   "next to the constructor, filled afterwards (a second query, then `foreach ($docs as &$d) { ... }`). One "
+   "class can carry both the row and what belongs to it; no separate flat row class is needed.",
    "A row that does not fit (a missing or extra column, a wrong type, the constructor refuses it) is a bug in the "
    "program and **panics** (500 in a handler). Tack checks the columns against the class when you build.",
    "SQLite has no booleans: read 0 / 1 into an `int`. Same SQL rules as `db_query()` (literal SQL, `?` values)."],
