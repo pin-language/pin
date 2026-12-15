@@ -3,7 +3,7 @@
 **A memory-safe programming language for web backends, with PHP-like syntax, compiled to native code.**
 
 [![test](https://github.com/pin-language/pin/actions/workflows/test.yml/badge.svg)](https://github.com/pin-language/pin/actions/workflows/test.yml)
-[![version](https://img.shields.io/badge/version-0.11.0_preview-orange)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-0.12.0_preview-orange)](CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 English · [ภาษาไทย](README.th.md)
@@ -14,7 +14,7 @@ garbage collector: memory is managed by ownership rules that the compiler checks
 simpler. Pin is built for JSON APIs and other web backends, and it is designed to be written by people
 and by AI coding agents.
 
-> **Status: public preview (0.11.0).** Pin is intended for evaluation and feedback. The language is still
+> **Status: public preview (0.12.0).** Pin is intended for evaluation and feedback. The language is still
 > changing between versions. **Do not use it in production yet.**
 
 > **Why GitHub lists Python and C for this repository.** The Pin compiler (`pinac.py`) is a prototype
@@ -295,7 +295,7 @@ file.pn ──► pinac.py ─────────────────�
 
 ## Project status
 
-**Available in 0.11.0:** classes, closures, named arguments, `?T` null safety, `throws` / `try` / `catch`, `go` / `await`,
+**Available in 0.12.0:** classes, closures, named arguments, heredoc strings, `?T` null safety, `throws` / `try` / `catch`, `go` / `await`,
 modules and Git packages, `json_decode` into classes, SQLite and PostgreSQL, server-sent events,
 WebSockets (text messages), an HTTP client, sending mail over SMTP, reading and writing text files, Unicode
 text (`mb_*`, `grapheme_*`, normalisation), and 226 built-in functions and constants.

@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.12.0 — 2026-12-15
+
+Fixes from the feedback of the first project built on Pin and Tack (an accounting API): each point was hit in real
+code (pin-language/pin#11).
+
+### New
+
+- **Heredoc and nowdoc strings**, as PHP 7.3+: `<<<SQL ... SQL` works like a `"string"` (escapes, `$var`),
+  `<<<'SQL' ... SQL` like a `'string'`. The closing marker may be indented; that indentation comes off every line.
+  A heredoc without `$var` is a literal, so `db_*` accept it as SQL: long SQL no longer needs ten lines of
+  `"..." . "..."`.
+- **A `string` / `?string` parameter may be assigned to** (`$q = trim($q);`), as in PHP. The function gets its own
+  copy at entry and the caller's value never changes, so no ownership rule changes; a function that never assigns to
+  it pays nothing. `int` / `float` / `bool` parameters could already be assigned; lists, maps and objects stay
+  read-only loans (`&` or `copy()`).
+- **`strrpos`, `stripos`, `strripos`, `substr_count`**, as PHP 8 but -1 for "not found" (like `strpos`). The
+  unknown-function error suggests what to use for `strrchr`, `strstr`, `stristr`, `strcmp`, `strcasecmp`,
+  `strncmp`, `substr_replace` and `strtr`.
+- **`pin vendor`** copies the packages in `pin.lock` into `vendor/` next to it; builds use that copy first, so a
+  container or CI build needs no download and no credentials for a private repository. The copy is still checked
+  against the sha256 in `pin.lock`: an edited one does not build.
+
+### Fixes
+
+- **PostgreSQL: a whole numeric reads as an int.** Numeric arithmetic keeps its scale even when the value is whole
+  (`SUM(x) * 7 / 100` and `AVG(x)` give `28.0000000000000000`), so every such aggregate needed
+  `CAST(... AS bigint)`. `db_int`, `db_all` and `db_json` now read it as 28; a real fraction is still refused, and the
+  message says to `ROUND` or `CAST` it in the SQL.
+- **A crash inside the compiler** (a bug in Pin) is a compile error at the statement being compiled, not a Python
+  traceback of hundreds of frames; `PIN_DEBUG=1` prints the traceback too. Code nested tens of thousands of levels
+  deep says so and asks to split it.
+- **clang 14** (Debian 12's default) failed with "ptr type is only supported in -opaque-pointers mode"; Pin now
+  says it needs clang 15 or newer.
+
+### Documentation
+
+- `db_all()` leaves a property that is not a constructor parameter at its default, so one class can hold a row and
+  a list filled by a second query.
+
 ## 0.11.0 — 2026-12-14
 
 Fixes for problems found by the first project built on Tack (pin-language/pin#7, pin-language/pin#8, pin-language/tack#3).
