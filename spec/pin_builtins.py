@@ -121,6 +121,24 @@ f("strpos", S, "strpos(string $haystack, string $needle): int", "Byte position o
   r'''echo strpos("hello", "ll"), " ", strpos("hello", "z"), " ", strpos("abc", ""), "\n";''',
   ["An empty needle matches at 0."],
   php="PHP returns `false` when not found; Pin returns `-1`, so write `strpos($s, $x) < 0`. There is no offset argument yet.")
+f("strrpos", S, "strrpos(string $haystack, string $needle): int", "Byte position of the last match, or -1.",
+  r'''echo strrpos("a/b/c", "/"), " ", strrpos("abc", "z"), "\n";''',
+  ["An empty needle matches at the end (the haystack's length)."],
+  php="PHP returns `false` when not found; Pin returns `-1`. There is no offset argument yet.")
+f("stripos", S, "stripos(string $haystack, string $needle): int",
+  "Like `strpos`, but ASCII letters match either case. -1 when not found.",
+  r'''echo stripos("Hello World", "WORLD"), " ", stripos("abc", "z"), "\n";''',
+  ["Only A-Z / a-z fold; other letters must match exactly (as PHP 8.2+). Use `mb_strtolower` on both for others."],
+  php="PHP returns `false` when not found; Pin returns `-1`.")
+f("strripos", S, "strripos(string $haystack, string $needle): int",
+  "Like `strrpos`, but ASCII letters match either case. -1 when not found.",
+  r'''echo strripos("a.TXT.txt", ".TXT"), "\n";''',
+  php="PHP returns `false` when not found; Pin returns `-1`.")
+f("substr_count", S, "substr_count(string $haystack, string $needle): int",
+  "How many times `$needle` occurs, not counting overlaps.",
+  r'''echo substr_count("a,b,,c", ","), " ", substr_count("aaa", "aa"), "\n";''',
+  ["An empty needle panics, as PHP throws."],
+  php="No offset / length arguments yet.")
 f("str_contains", S, "str_contains(string $haystack, string $needle): bool", "Whether `$needle` occurs in `$haystack`.",
   r'''echo str_contains("pineapple", "apple") ? "yes" : "no", "\n";''')
 f("str_starts_with", S, "str_starts_with(string $s, string $prefix): bool", "Whether `$s` begins with `$prefix`.",

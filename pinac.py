@@ -36,6 +36,26 @@ class CompileError(Exception):
         self.msg, self.line, self.file = msg, line, file   # file: set for errors in imported modules
 
 
+# The statement being parsed or compiled, so a crash inside the compiler (a bug in Pin) can still name a place in
+# the program instead of printing a Python traceback (PIN_DEBUG=1 prints the traceback as well).
+_AT = {"line": 0}
+
+
+def internal_error(err, file):
+    """A CompileError for an exception that is not one: a bug in the compiler, reported at the last statement."""
+    if os.environ.get("PIN_DEBUG") == "1":
+        import traceback
+        traceback.print_exception(err)
+    if isinstance(err, RecursionError):
+        return CompileError("this code nests too deeply for the compiler (tens of thousands of levels of "
+                            "parentheses, calls or blocks inside one another): split it into smaller functions or "
+                            "variables", _AT["line"], file)
+    what = f"{type(err).__name__}: {str(err)[:200]}"
+    return CompileError(f"internal compiler error near this line ({what}). This is a bug in Pin, not in your "
+                        f"program: please report it at github.com/pin-language/pin/issues with the code around this "
+                        f"line (PIN_DEBUG=1 shows the Python traceback)", _AT["line"], file)
+
+
 # ----------------------------------------------------------------------------- lexer
 
 TOKEN_RE = re.compile(r"""
@@ -439,6 +459,7 @@ class Parser:
 
     def statement(self):
         t = self.cur
+        _AT["line"] = t.line
         if t.val == "{" and t.kind == "OP":
             return self.block()
         if t.kind == "IDENT":
@@ -1206,6 +1227,14 @@ PHP_FUNCTION_HINTS = {
         "array_push": "write $xs[] = $value;",         "count_chars": "not in Pin",
     "print_r": "no print_r(): echo json_encode($value)", "var_dump": "no var_dump(): echo json_encode($value)",
     "print": "use echo",
+    "strrchr": "substr($s, strrpos($s, $c)) (check strrpos() >= 0 first: it is -1 when not found)",
+    "strstr": "substr($s, strpos($s, $x)) (check strpos() >= 0 first); before it: substr($s, 0, strpos($s, $x))",
+    "stristr": "substr($s, stripos($s, $x)) (check stripos() >= 0 first)",
+    "strcmp": "compare with < == > (strings compare byte by byte, like strcmp)",
+    "strcasecmp": "strtolower($a) == strtolower($b), or < > on the lowered strings",
+    "strncmp": "str_starts_with($a, substr($b, 0, $n)) or substr($a, 0, $n) == substr($b, 0, $n)",
+    "substr_replace": "substr($s, 0, $start) . $new . substr($s, $start + $length)",
+    "strtr": "str_replace($from, $to, $s) (str_replace takes lists for several pairs)",
     "fgets": "try read_line() reads one line of standard input", "readline": "try read_line()",
     "stream_get_line": "try read_line()",
             "usleep": "sleep_ms($milliseconds) waits without blocking other tasks",
@@ -1279,7 +1308,7 @@ CONSTANTS = {"FILTER_VALIDATE_INT": ("int", 257), "FILTER_VALIDATE_BOOL": ("int"
              "PHP_EOL": ("str", "\n")}
 
 BUILTINS = {"ws_start", "ws_receive", "ws_send", "smtp_send", "file_get_contents", "file_put_contents", "file_exists", "is_file", "is_dir", "filesize", "unlink", "mkdir", "scandir", "json_raw", "json_at", "json_len", "read_line", "http_get", "http_post", "http_stream", "stream_next", "stream_last_id", "run", "await_all", "await_timeout", "hub_publish", "hub_subscribe", "hub_resume", "hub_next", "hub_last_id",
-            "sse_start", "sse_send", "sse_send_id", "sse_comment", "sleep_ms", "flush", "error", "request_header", "request_has_header", "request_ip", "response_header", "count", "fill", "copy", "sqrt", "intdiv", "strlen", "substr", "strpos", "mb_strlen", "mb_substr", "mb_strpos", "mb_chr", "mb_ord", "grapheme_strlen", "grapheme_substr", "mb_strtolower", "mb_strtoupper", "normalizer_normalize", "sprintf", "printf", "date", "filter_var", "nl2br", "json_validate", "array_key_first", "array_key_last", "ctype_digit", "ctype_alpha", "ctype_alnum", "ctype_space", "ctype_upper", "ctype_lower", "ctype_xdigit", "ksort", "krsort", "asort", "arsort", "range", "array_count_values", "array_flip", "array_combine", "mb_str_split", "fmod", "log", "log10", "exp", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pi", "pow", "is_nan", "is_finite", "is_infinite", "usort", "array_reduce", "array_map", "array_filter", "array_pop", "array_shift", "array_slice", "array_merge", "array_reverse", "array_search", "array_unique", "is_numeric", "str_pad", "mb_str_pad", "ucwords", "strrev", "str_replace", "ltrim", "rtrim", "ucfirst", "lcfirst", "htmlspecialchars", "base64_encode", "base64_decode", "rawurldecode", "urldecode", "number_format", "round", "floor", "ceil", "abs", "max", "min", "in_array", "array_keys", "array_values", "array_sum", "str_contains",
+            "sse_start", "sse_send", "sse_send_id", "sse_comment", "sleep_ms", "flush", "error", "request_header", "request_has_header", "request_ip", "response_header", "count", "fill", "copy", "sqrt", "intdiv", "strlen", "substr", "strpos", "strrpos", "stripos", "strripos", "substr_count", "mb_strlen", "mb_substr", "mb_strpos", "mb_chr", "mb_ord", "grapheme_strlen", "grapheme_substr", "mb_strtolower", "mb_strtoupper", "normalizer_normalize", "sprintf", "printf", "date", "filter_var", "nl2br", "json_validate", "array_key_first", "array_key_last", "ctype_digit", "ctype_alpha", "ctype_alnum", "ctype_space", "ctype_upper", "ctype_lower", "ctype_xdigit", "ksort", "krsort", "asort", "arsort", "range", "array_count_values", "array_flip", "array_combine", "mb_str_split", "fmod", "log", "log10", "exp", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pi", "pow", "is_nan", "is_finite", "is_infinite", "usort", "array_reduce", "array_map", "array_filter", "array_pop", "array_shift", "array_slice", "array_merge", "array_reverse", "array_search", "array_unique", "is_numeric", "str_pad", "mb_str_pad", "ucwords", "strrev", "str_replace", "ltrim", "rtrim", "ucfirst", "lcfirst", "htmlspecialchars", "base64_encode", "base64_decode", "rawurldecode", "urldecode", "number_format", "round", "floor", "ceil", "abs", "max", "min", "in_array", "array_keys", "array_values", "array_sum", "str_contains",
             "str_starts_with", "str_ends_with", "str_repeat", "strtolower", "strtoupper", "trim", "intval",
             "strval", "json_encode", "isset", "array_key_exists", "unset", "serve", "http_status",
             "wrapping_add", "wrapping_sub", "wrapping_mul", "explode", "implode", "sort", "rsort",
@@ -1456,6 +1485,10 @@ declare i64 @pn_str_cmp(ptr, ptr)
 declare i64 @pn_str_to_int(ptr)
 declare ptr @pn_substr(ptr, i64, i64, i64)
 declare i64 @pn_strpos(ptr, ptr)
+declare i64 @pn_strrpos(ptr, ptr)
+declare i64 @pn_stripos(ptr, ptr)
+declare i64 @pn_strripos(ptr, ptr)
+declare i64 @pn_substr_count(ptr, ptr)
 declare i64 @pn_str_contains(ptr, ptr)
 declare i64 @pn_str_starts(ptr, ptr)
 declare i64 @pn_str_ends(ptr, ptr)
@@ -5473,10 +5506,10 @@ class FuncGen:
         if name == "mb_ord":
             self.argc(e, 1)
             return self.call("i64", "@pn_mb_ord", f"ptr {self.str_arg(e, 0)}"), "int", False
-        if name == "strpos":
+        if name in ("strpos", "strrpos", "stripos", "strripos", "substr_count"):
             self.argc(e, 2)
             h, n = self.str_arg(e, 0), self.str_arg(e, 1)
-            return self.call("i64", "@pn_strpos", f"ptr {h}", f"ptr {n}"), "int", False
+            return self.call("i64", f"@pn_{name}", f"ptr {h}", f"ptr {n}"), "int", False
         if name in ("str_contains", "str_starts_with", "str_ends_with"):
             self.argc(e, 2)
             h, n = self.str_arg(e, 0), self.str_arg(e, 1)
@@ -5868,6 +5901,7 @@ class FuncGen:
     # --- statements
     def stmt(self, s):
         k = s.kind
+        _AT["line"] = s.line
         if k == "block":
             for x in s.body:
                 self.stmt(x)
@@ -7025,6 +7059,8 @@ def parse_file(path, src=None):
     except CompileError as err:
         err.file = err.file or path
         raise
+    except Exception as err:            # RecursionError included: a bug in the parser, shown at a place
+        raise internal_error(err, path) from None
 
 
 def split_type_args(inner):
@@ -7431,6 +7467,8 @@ def compile_file(path, src=None):
         except CompileError as err:
             err.file = err.file or ci.file
             raise
+        except Exception as err:
+            raise internal_error(err, ci.file) from None
 
     def gen_init(ci):                       # init.Class: stores the property defaults into a new object
         try:
@@ -7484,6 +7522,8 @@ def compile_file(path, src=None):
         except CompileError as err:
             err.file = err.file or file
             raise
+        except Exception as err:
+            raise internal_error(err, file) from None
     return "\n".join(mod.header() + out) + "\n" + TBAA
 
 
@@ -7979,7 +8019,14 @@ def link(ir, out):
                                 "-fdata-sections", ll, os.path.join(HERE, "runtime.c"), "-lm", *db, strip, "-o", out],
                                capture_output=True, text=True)
     if r.returncode:
-        if db and ("sqlite3.h" in r.stderr or "lsqlite3" in r.stderr):
+        if "opaque-pointers" in r.stderr or "opaque pointers" in r.stderr:
+            v = subprocess.run(["clang", "--version"], capture_output=True, text=True).stdout.splitlines()
+            print(f"error: Pin needs clang 15 or newer (this one is {v[0] if v else 'unknown'}: it cannot read "
+                  "the ptr type Pin's LLVM code uses). Linux: install a newer clang package (apt-cache search '^clang-[0-9]' "
+                  "lists them, or apt.llvm.org) and put it first in PATH as clang; macOS: update Xcode's command "
+                  "line tools",
+                  file=sys.stderr)
+        elif db and ("sqlite3.h" in r.stderr or "lsqlite3" in r.stderr):
             print("error: this program uses the database, which needs SQLite's development files. "
                   "Ubuntu/Debian: sudo apt install libsqlite3-dev · Fedora: sudo dnf install sqlite-devel "
                   "(macOS has them already)", file=sys.stderr)
