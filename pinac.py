@@ -1513,6 +1513,7 @@ declare void @pn_print_str(ptr)
 declare ptr @pn_str_new(i64)
 declare void @pn_str_free(ptr)
 declare ptr @pn_str_dup(ptr)
+declare ptr @pn_str_dup_opt(ptr)
 declare ptr @pn_str_add_str(ptr, ptr)
 declare ptr @pn_str_add_int(ptr, i64)
 declare ptr @pn_str_add_float(ptr, double)
@@ -2367,6 +2368,41 @@ class FuncGen:
                 self.inits.append(f"  store {llty(ptype)} %arg.{pname[1:]}, ptr {self.slot(pname)}")
             self.flow.assigned.add(pname)
 
+    def own_string_params(self, nodes):
+        """A string / ?string parameter the body assigns to ($q = trim($q), as PHP code does) gets its own copy at
+        entry and is an ordinary local from then on. The caller's string is never touched, so this changes no
+        ownership rule; a function that never assigns to it pays nothing. Lists, maps and objects stay read-only."""
+        names = {n for t, n, ref in self.params if not ref and strip_opt(t) == "string" and n in self.borrowed}
+        if not names:
+            return
+        written = set()
+
+        def walk(x):
+            if isinstance(x, (list, tuple)):
+                for y in x:
+                    walk(y)
+                return
+            if not isinstance(x, Node):
+                return
+            if x.kind == "assign" and x.target.kind == "var" and x.target.name in names:
+                written.add(x.target.name)
+            if x.kind == "ref" and getattr(x.e, "kind", None) == "var" and x.e.name in names:
+                written.add(x.e.name)
+            if x.kind == "closure":
+                return                          # a closure's body is its own function
+            for k, v in x.__dict__.items():
+                if k not in ("kind", "line"):
+                    walk(v)
+        walk(nodes)
+        for n in written:
+            t = self.vars[n]
+            self.borrowed.discard(n)
+            store = f"  store {llty(t)} %arg.{n[1:]}, ptr {self.slot(n)}"
+            i = self.inits.index(store)
+            r = f"%own.{n[1:]}"
+            self.inits[i:i + 1] = [f"  {r} = call ptr {'@pn_str_dup_opt' if is_opt(t) else '@pn_str_dup'}"
+                                   f"(ptr %arg.{n[1:]})", f"  store ptr {r}, ptr {self.slot(n)}"]
+
     @property
     def shown(self):
         """How messages name this function."""
@@ -2415,6 +2451,7 @@ class FuncGen:
         """Number every node in evaluation order (children before their parent) and note where each variable
         is read. A borrowed variable ($u = $users[0]) blocks changes to what it borrows from only while it is
         used again later (ownership-v2.md R2); these numbers say what "later" is."""
+        self.own_string_params(nodes)
         count = [0]
         self.uses = {}
         self.writes = {}        # variable -> [(order, line)] of the places that replace it (loop check, C4)

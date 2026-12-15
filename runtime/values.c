@@ -201,6 +201,8 @@ Str *pn_str_dup(Str *s) {
     if (s->cap < 0) return s;
     return str_from(s->data, s->len);
 }
+// a ?string parameter the function assigns to: its own copy, null stays null
+Str *pn_str_dup_opt(Str *s) { return s ? pn_str_dup(s) : NULL; }
 
 // Make room for `extra` more bytes. Takes ownership of `s`; returns the (possibly new) string.
 static Str *str_reserve(Str *s, int64_t extra) {

@@ -53,7 +53,8 @@ gcc -g -fsanitize=address,undefined runtime.c X.o -lm -pthread -o X_asan && ./X_
 3. **Ownership**: each list/map/string has exactly one owner; freed when the owner's function returns or
    the variable is overwritten. Lists/maps **move** on `$b = $a`; strings **copy** (literals never copied).
    Function arguments are **read-only borrows**. Borrowed values (params, foreach vars) cannot be changed,
-   moved or returned. No mutation of a container while `foreach` walks it.
+   moved or returned. Exception (owner delegated, 2026-12-15): a `string` / `?string` / scalar parameter may be
+   assigned to (`$q = trim($q)`); the function then works on its own copy, so the caller's value never changes. No mutation of a container while `foreach` walks it.
 4. **No global variables** — this is what lets `serve()` run handlers on many threads with no locks.
 5. Conditions must be `bool` (no truthiness). `/` always returns float (like PHP); `intdiv()` for ints.
 6. Runtime errors (index out of range, missing map key, div by zero, `intdiv(INT_MIN,-1)`, size too large)
