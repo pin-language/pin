@@ -1,0 +1,9 @@
+function where_sql(string $col): string {
+    return " WHERE " . $col . " = ?";
+}
+function handle(string $method, string $path, string $body): string throws {
+    $db = db_open(":memory:");
+    $col = query_param($path, "sort");          // from the client: the helper's result is not literal any more
+    return db_json($db, "SELECT * FROM t" . where_sql($col), ["1"]);
+}
+serve(8080, "handle");

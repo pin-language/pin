@@ -1,0 +1,2 @@
+function f(string $a, int $b = 0): int { return $b; }
+echo f("x", a: "y"), "\n";

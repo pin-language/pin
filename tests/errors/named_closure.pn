@@ -1,0 +1,2 @@
+$f = fn(int $x): int => $x + 1;
+echo $f(x: 2), "\n";

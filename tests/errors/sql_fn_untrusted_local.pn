@@ -1,0 +1,6 @@
+function cols_sql(string $c): string {
+    $cols = $c . ", " . env("EXTRA_COLS");      // a local built from a value from outside
+    return "SELECT " . $cols . " FROM t";
+}
+$db = db_open(":memory:");
+echo db_json($db, cols_sql("id"), []), "\n";

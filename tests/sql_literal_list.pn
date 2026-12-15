@@ -1,0 +1,34 @@
+// Items of a list or map built only from literals are literal SQL (postgres.md G6): a whitelist of columns, or a
+// query builder that picks a column and an operator by number without an if per pair.
+class Doc {
+    public function __construct(public int $id, public string $name, public int $views) {}
+}
+
+function sorted(db $db, string $sort, bool $desc): list<Doc> {
+    $columns = ["name" => "name", "views" => "views", "newest" => "id"];   // the whitelist
+    $order = "name";
+    if (array_key_exists($sort, $columns)) { $order = $columns[$sort]; }
+    $sql = "SELECT id, name, views FROM docs ORDER BY " . $order . ($desc ? " DESC" : "");   // either side is literal
+    return db_all($db, $sql, []);
+}
+
+function where_code(db $db, int $col, int $op, string $value): list<Doc> {
+    $cols = ["id", "name", "views"];
+    $ops = ["=", "<>", "<", "<=", ">", ">=", "LIKE"];
+    $parts = [["SELECT id, name, views FROM docs"], ["WHERE"]];
+    $parts[] = ["ORDER BY id"];
+    $sql = $parts[0][0] . " " . $parts[1][0] . " " . $cols[$col] . " " . $ops[$op] . " ? " . $parts[2][0];
+    return db_all($db, $sql, [$value]);
+}
+
+$db = db_open(":memory:");
+db_exec($db, "CREATE TABLE docs (id INTEGER PRIMARY KEY, name TEXT NOT NULL, views INTEGER NOT NULL)", []);
+db_exec($db, "INSERT INTO docs (name, views) VALUES (?, ?), (?, ?), (?, ?)", ["b", "5", "a", "50", "c", "7"]);
+foreach (sorted($db, "views", true) as $d) { echo $d->name, " "; }
+echo "\n";
+foreach (sorted($db, "x; DROP TABLE docs", false) as $d) { echo $d->name, " "; }
+echo "\n";
+foreach (where_code($db, 2, 4, "6") as $d) { echo $d->name, "=", $d->views, " "; }
+echo "\n";
+foreach (where_code($db, 1, 6, "%") as $d) { echo $d->name, " "; }
+echo "\n";
