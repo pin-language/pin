@@ -1,0 +1,30 @@
+// heredoc and nowdoc, as PHP 7.3+: the closing marker's indentation comes off every line
+function rows_sql(): string {
+    return <<<SQL
+        SELECT d.id, d.doc_no, p.name AS project
+        FROM documents d
+        LEFT JOIN projects p ON p.id = d.project_id
+        SQL;
+}
+$name = "Pin";
+$n = 3;
+echo <<<TXT
+    Hello $name, you have {$n} "new" messages.
+      (indented two more)\tand a tab
+    TXT, "\n";
+echo <<<'RAW'
+    no $interpolation, no \t escapes, 'quotes' fine
+    RAW, "\n";
+echo rows_sql(), "\n";
+echo strlen(<<<E
+E), "\n";
+$db = db_open(":memory:");
+db_exec($db, <<<SQL
+    CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL)
+    SQL, []);
+db_exec($db, "INSERT INTO t (name) VALUES (?)", ["a"]);
+echo db_json($db, <<<SQL
+    SELECT id, name
+    FROM t
+    WHERE id = ?
+    SQL, ["1"]), "\n";

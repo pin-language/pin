@@ -82,9 +82,47 @@ class Tok:
         return f"{self.kind}:{self.val!r}@{self.line}"
 
 
+HEREDOC_RE = re.compile(r"<<<[ \t]*(?:(?P<id>[A-Za-z_]\w*)|'(?P<now>[A-Za-z_]\w*)'|\"(?P<qid>[A-Za-z_]\w*)\")[ \t]*\r?\n")
+
+
+def heredoc(src, pos, line):
+    """<<<SQL ... SQL (like a "string") and <<<'SQL' ... SQL (like a 'string'), as PHP 7.3+: the closing marker may
+    be indented, and that indentation is taken off every line. Returns (an ordinary STRING token's text, the end)."""
+    m = HEREDOC_RE.match(src, pos)
+    name = m.group("id") or m.group("now") or m.group("qid")
+    start = m.end()
+    end = re.compile(r"^([ \t]*)" + name + r"(?![A-Za-z0-9_])", re.M).search(src, start)
+    if not end:
+        raise CompileError(f"<<<{name}: no closing {name} on a line of its own", line)
+    indent = end.group(1)
+    body = src[start:end.start()]
+    if body.endswith("\n"):
+        body = body[:-1]
+    if body.endswith("\r"):
+        body = body[:-1]
+    lines = body.split("\n") if body or end.start() > start else []
+    for i, l in enumerate(lines):
+        if l.strip() and not l.startswith(indent):
+            raise CompileError(f"<<<{name}: every line must be indented at least as far as the closing {name}",
+                               line + 1 + i)
+        lines[i] = l[len(indent):] if l.startswith(indent) else l.lstrip(" \t")
+    text = "\n".join(lines)
+    if m.group("now"):
+        tok = "'" + text.replace("\\", "\\\\").replace("'", "\\'") + "'"
+    else:
+        tok = '"' + re.sub(r'(?<!\\)((?:\\\\)*)"', r'\1\\"', text) + '"'
+    return tok, end.end()
+
+
 def lex(src):
     toks, pos, line = [], 0, 1
     while pos < len(src):
+        if src.startswith("<<<", pos) and HEREDOC_RE.match(src, pos):
+            text, end = heredoc(src, pos, line)
+            toks.append(Tok("STRING", text, line))
+            line += src.count("\n", pos, end)
+            pos = end
+            continue
         m = TOKEN_RE.match(src, pos)
         if not m:
             raise CompileError(f"unexpected character {src[pos]!r}", line)

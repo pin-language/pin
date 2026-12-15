@@ -1,0 +1,1 @@
+heredoc_line.pn:5: error: variable $nope is used before it is assigned
