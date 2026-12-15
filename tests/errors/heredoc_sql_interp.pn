@@ -1,0 +1,8 @@
+function f(string $path): string {
+    $db = db_open(":memory:");
+    $name = query_param($path, "name");
+    return db_json($db, <<<SQL
+        SELECT * FROM t WHERE name = '$name'
+        SQL, []);
+}
+serve(8080, "f");

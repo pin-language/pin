@@ -1,0 +1,5 @@
+$s = <<<T
+    one
+    two
+    T;
+echo $nope;

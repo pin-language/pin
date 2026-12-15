@@ -1,0 +1,15 @@
+<?php
+// numeric arithmetic keeps its scale even when the value is whole: SUM(x) * 7 / 100 gives "28.0000000000000000".
+// A whole numeric reads as an int (db_int, db_all, db_json); one with a real fraction does not (see panic_numeric_fraction).
+class Totals { public function __construct(public int $n, public int $sum, public int $vat, public int $avg, public float $price) {} }
+$db = db_open(env("DATABASE_URL"));
+db_exec($db, "DROP TABLE IF EXISTS pin_amounts", []);
+db_exec($db, "CREATE TABLE pin_amounts (amount bigint NOT NULL)", []);
+db_exec($db, "INSERT INTO pin_amounts (amount) VALUES (?), (?)", ["150", "250"]);
+$q = db_query($db, "SELECT SUM(amount) * 7 / 100 AS vat, AVG(amount) AS avg FROM pin_amounts", []);
+if (db_next($q)) { echo db_int($q, "vat"), " ", db_int($q, "avg"), "\n"; }
+$sql = "SELECT COUNT(*) AS n, SUM(amount) AS sum, SUM(amount) * 7 / 100 AS vat, AVG(amount) AS avg, 2.50::numeric(10,2) AS price FROM pin_amounts";
+echo db_json($db, $sql, []), "\n";
+list<Totals> $t = db_all($db, $sql, []);
+echo $t[0]->n, " ", $t[0]->sum, " ", $t[0]->vat, " ", $t[0]->avg, " ", $t[0]->price, "\n";
+db_exec($db, "DROP TABLE pin_amounts", []);

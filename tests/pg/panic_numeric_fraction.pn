@@ -1,0 +1,4 @@
+<?php
+$db = db_open(env("DATABASE_URL"));
+$q = db_query($db, "SELECT 400::bigint / 3.0 AS s", []);
+if (db_next($q)) { echo db_int($q, "s"), "\n"; }

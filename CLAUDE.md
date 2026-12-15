@@ -39,7 +39,7 @@ gcc -g -fsanitize=address,undefined runtime.c X.o -lm -pthread -o X_asan && ./X_
 
 | path | what |
 |---|---|
-| `pinac.py` | whole compiler, one file (~8,000 lines at 0.11.0). `Parser` → AST `Node`s; `FuncGen` does type checking, ownership checking and IR emission in one pass |
+| `pinac.py` | whole compiler, one file (~8,200 lines at 0.12.0). `Parser` → AST `Node`s; `FuncGen` does type checking, ownership checking and IR emission in one pass |
 | `runtime.c` + `runtime/*.c` | one translation unit: `runtime.c` only `#include`s `runtime/core.c` (allocator, per-request tracking, panics), `tasks.c` (green threads, scheduler), `values.c` (lists, strings, maps, JSON, objects, UTF-8 checks), `request.c`, `unicode.c` (`mb_*`, `grapheme_*`; table generated into `unicode_data.h`), `text.c` (the small PHP string / list helpers), `jdecode.c` (json_decode into classes), `crypto.c` (SHA-256, HMAC, PBKDF2, random), `hub.c`, `server.c` (HTTP/1.1, epoll/kqueue, SSE), `client.c` (http client, run), `sqlite.c`, `postgres.c` (libpq through dlopen). Build stays `clang ... runtime.c` |
 | `tests/` | `*.pn` + `expected/*.out`; `errors/*.pn` must fail to compile; `panics/*.pn` must exit 1; `server/panics.pn` = handler panics give 500 |
 | `tests/bench/`, `tests/server/api.pn` | the benchmark programs and the JSON API, kept as tests |
@@ -53,7 +53,8 @@ gcc -g -fsanitize=address,undefined runtime.c X.o -lm -pthread -o X_asan && ./X_
 3. **Ownership**: each list/map/string has exactly one owner; freed when the owner's function returns or
    the variable is overwritten. Lists/maps **move** on `$b = $a`; strings **copy** (literals never copied).
    Function arguments are **read-only borrows**. Borrowed values (params, foreach vars) cannot be changed,
-   moved or returned. No mutation of a container while `foreach` walks it.
+   moved or returned. Exception (owner delegated, 2026-12-15): a `string` / `?string` / scalar parameter may be
+   assigned to (`$q = trim($q)`); the function then works on its own copy, so the caller's value never changes. No mutation of a container while `foreach` walks it.
 4. **No global variables** — this is what lets `serve()` run handlers on many threads with no locks.
 5. Conditions must be `bool` (no truthiness). `/` always returns float (like PHP); `intdiv()` for ints.
 6. Runtime errors (index out of range, missing map key, div by zero, `intdiv(INT_MIN,-1)`, size too large)
