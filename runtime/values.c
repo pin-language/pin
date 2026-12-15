@@ -201,6 +201,8 @@ Str *pn_str_dup(Str *s) {
     if (s->cap < 0) return s;
     return str_from(s->data, s->len);
 }
+// a ?string parameter the function assigns to: its own copy, null stays null
+Str *pn_str_dup_opt(Str *s) { return s ? pn_str_dup(s) : NULL; }
 
 // Make room for `extra` more bytes. Takes ownership of `s`; returns the (possibly new) string.
 static Str *str_reserve(Str *s, int64_t extra) {
@@ -342,6 +344,43 @@ int64_t pn_strpos(Str *h, Str *needle) {
     if (needle->len == 0) return 0;
     void *p = memmem(h->data, (size_t)h->len, needle->data, (size_t)needle->len);
     return p ? (int64_t)((char *)p - h->data) : -1;
+}
+
+// strrpos: byte position of the last match, or -1 (an empty needle matches at the end, as in PHP)
+int64_t pn_strrpos(Str *h, Str *needle) {
+    if (needle->len > h->len) return -1;
+    for (int64_t i = h->len - needle->len; i >= 0; i--)
+        if (memcmp(h->data + i, needle->data, (size_t)needle->len) == 0) return i;
+    return -1;
+}
+
+static int ascii_lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+static int ci_match(const char *a, const char *b, int64_t n) {
+    for (int64_t i = 0; i < n; i++) if (ascii_lower((unsigned char)a[i]) != ascii_lower((unsigned char)b[i])) return 0;
+    return 1;
+}
+// stripos / strripos: ASCII letters match either case (as PHP 8, which is locale-independent since 8.2)
+int64_t pn_stripos(Str *h, Str *needle) {
+    for (int64_t i = 0; i + needle->len <= h->len; i++) if (ci_match(h->data + i, needle->data, needle->len)) return i;
+    return -1;
+}
+int64_t pn_strripos(Str *h, Str *needle) {
+    if (needle->len > h->len) return -1;
+    for (int64_t i = h->len - needle->len; i >= 0; i--) if (ci_match(h->data + i, needle->data, needle->len)) return i;
+    return -1;
+}
+
+// substr_count: matches that do not overlap, as PHP ("aaa" has one "aa"). An empty needle panics (PHP throws).
+int64_t pn_substr_count(Str *h, Str *needle) {
+    if (needle->len == 0) panic_msg("substr_count(): the needle cannot be empty");
+    int64_t n = 0;
+    for (int64_t i = 0; i + needle->len <= h->len;) {
+        char *p = memmem(h->data + i, (size_t)(h->len - i), needle->data, (size_t)needle->len);
+        if (!p) break;
+        n++;
+        i = (int64_t)(p - h->data) + needle->len;
+    }
+    return n;
 }
 
 int64_t pn_str_contains(Str *h, Str *n) { return pn_strpos(h, n) >= 0; }

@@ -36,6 +36,26 @@ class CompileError(Exception):
         self.msg, self.line, self.file = msg, line, file   # file: set for errors in imported modules
 
 
+# The statement being parsed or compiled, so a crash inside the compiler (a bug in Pin) can still name a place in
+# the program instead of printing a Python traceback (PIN_DEBUG=1 prints the traceback as well).
+_AT = {"line": 0}
+
+
+def internal_error(err, file):
+    """A CompileError for an exception that is not one: a bug in the compiler, reported at the last statement."""
+    if os.environ.get("PIN_DEBUG") == "1":
+        import traceback
+        traceback.print_exception(err)
+    if isinstance(err, RecursionError):
+        return CompileError("this code nests too deeply for the compiler (tens of thousands of levels of "
+                            "parentheses, calls or blocks inside one another): split it into smaller functions or "
+                            "variables", _AT["line"], file)
+    what = f"{type(err).__name__}: {str(err)[:200]}"
+    return CompileError(f"internal compiler error near this line ({what}). This is a bug in Pin, not in your "
+                        f"program: please report it at github.com/pin-language/pin/issues with the code around this "
+                        f"line (PIN_DEBUG=1 shows the Python traceback)", _AT["line"], file)
+
+
 # ----------------------------------------------------------------------------- lexer
 
 TOKEN_RE = re.compile(r"""
@@ -62,9 +82,47 @@ class Tok:
         return f"{self.kind}:{self.val!r}@{self.line}"
 
 
+HEREDOC_RE = re.compile(r"<<<[ \t]*(?:(?P<id>[A-Za-z_]\w*)|'(?P<now>[A-Za-z_]\w*)'|\"(?P<qid>[A-Za-z_]\w*)\")[ \t]*\r?\n")
+
+
+def heredoc(src, pos, line):
+    """<<<SQL ... SQL (like a "string") and <<<'SQL' ... SQL (like a 'string'), as PHP 7.3+: the closing marker may
+    be indented, and that indentation is taken off every line. Returns (an ordinary STRING token's text, the end)."""
+    m = HEREDOC_RE.match(src, pos)
+    name = m.group("id") or m.group("now") or m.group("qid")
+    start = m.end()
+    end = re.compile(r"^([ \t]*)" + name + r"(?![A-Za-z0-9_])", re.M).search(src, start)
+    if not end:
+        raise CompileError(f"<<<{name}: no closing {name} on a line of its own", line)
+    indent = end.group(1)
+    body = src[start:end.start()]
+    if body.endswith("\n"):
+        body = body[:-1]
+    if body.endswith("\r"):
+        body = body[:-1]
+    lines = body.split("\n") if body or end.start() > start else []
+    for i, l in enumerate(lines):
+        if l.strip() and not l.startswith(indent):
+            raise CompileError(f"<<<{name}: every line must be indented at least as far as the closing {name}",
+                               line + 1 + i)
+        lines[i] = l[len(indent):] if l.startswith(indent) else l.lstrip(" \t")
+    text = "\n".join(lines)
+    if m.group("now"):
+        tok = "'" + text.replace("\\", "\\\\").replace("'", "\\'") + "'"
+    else:
+        tok = '"' + re.sub(r'(?<!\\)((?:\\\\)*)"', r'\1\\"', text) + '"'
+    return tok, end.end()
+
+
 def lex(src):
     toks, pos, line = [], 0, 1
     while pos < len(src):
+        if src.startswith("<<<", pos) and HEREDOC_RE.match(src, pos):
+            text, end = heredoc(src, pos, line)
+            toks.append(Tok("STRING", text, line))
+            line += src.count("\n", pos, end)
+            pos = end
+            continue
         m = TOKEN_RE.match(src, pos)
         if not m:
             raise CompileError(f"unexpected character {src[pos]!r}", line)
@@ -439,6 +497,7 @@ class Parser:
 
     def statement(self):
         t = self.cur
+        _AT["line"] = t.line
         if t.val == "{" and t.kind == "OP":
             return self.block()
         if t.kind == "IDENT":
@@ -1206,6 +1265,14 @@ PHP_FUNCTION_HINTS = {
         "array_push": "write $xs[] = $value;",         "count_chars": "not in Pin",
     "print_r": "no print_r(): echo json_encode($value)", "var_dump": "no var_dump(): echo json_encode($value)",
     "print": "use echo",
+    "strrchr": "substr($s, strrpos($s, $c)) (check strrpos() >= 0 first: it is -1 when not found)",
+    "strstr": "substr($s, strpos($s, $x)) (check strpos() >= 0 first); before it: substr($s, 0, strpos($s, $x))",
+    "stristr": "substr($s, stripos($s, $x)) (check stripos() >= 0 first)",
+    "strcmp": "compare with < == > (strings compare byte by byte, like strcmp)",
+    "strcasecmp": "strtolower($a) == strtolower($b), or < > on the lowered strings",
+    "strncmp": "str_starts_with($a, substr($b, 0, $n)) or substr($a, 0, $n) == substr($b, 0, $n)",
+    "substr_replace": "substr($s, 0, $start) . $new . substr($s, $start + $length)",
+    "strtr": "str_replace($from, $to, $s) (str_replace takes lists for several pairs)",
     "fgets": "try read_line() reads one line of standard input", "readline": "try read_line()",
     "stream_get_line": "try read_line()",
             "usleep": "sleep_ms($milliseconds) waits without blocking other tasks",
@@ -1279,7 +1346,7 @@ CONSTANTS = {"FILTER_VALIDATE_INT": ("int", 257), "FILTER_VALIDATE_BOOL": ("int"
              "PHP_EOL": ("str", "\n")}
 
 BUILTINS = {"ws_start", "ws_receive", "ws_send", "smtp_send", "file_get_contents", "file_put_contents", "file_exists", "is_file", "is_dir", "filesize", "unlink", "mkdir", "scandir", "json_raw", "json_at", "json_len", "read_line", "http_get", "http_post", "http_stream", "stream_next", "stream_last_id", "run", "await_all", "await_timeout", "hub_publish", "hub_subscribe", "hub_resume", "hub_next", "hub_last_id",
-            "sse_start", "sse_send", "sse_send_id", "sse_comment", "sleep_ms", "flush", "error", "request_header", "request_has_header", "request_ip", "response_header", "count", "fill", "copy", "sqrt", "intdiv", "strlen", "substr", "strpos", "mb_strlen", "mb_substr", "mb_strpos", "mb_chr", "mb_ord", "grapheme_strlen", "grapheme_substr", "mb_strtolower", "mb_strtoupper", "normalizer_normalize", "sprintf", "printf", "date", "filter_var", "nl2br", "json_validate", "array_key_first", "array_key_last", "ctype_digit", "ctype_alpha", "ctype_alnum", "ctype_space", "ctype_upper", "ctype_lower", "ctype_xdigit", "ksort", "krsort", "asort", "arsort", "range", "array_count_values", "array_flip", "array_combine", "mb_str_split", "fmod", "log", "log10", "exp", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pi", "pow", "is_nan", "is_finite", "is_infinite", "usort", "array_reduce", "array_map", "array_filter", "array_pop", "array_shift", "array_slice", "array_merge", "array_reverse", "array_search", "array_unique", "is_numeric", "str_pad", "mb_str_pad", "ucwords", "strrev", "str_replace", "ltrim", "rtrim", "ucfirst", "lcfirst", "htmlspecialchars", "base64_encode", "base64_decode", "rawurldecode", "urldecode", "number_format", "round", "floor", "ceil", "abs", "max", "min", "in_array", "array_keys", "array_values", "array_sum", "str_contains",
+            "sse_start", "sse_send", "sse_send_id", "sse_comment", "sleep_ms", "flush", "error", "request_header", "request_has_header", "request_ip", "response_header", "count", "fill", "copy", "sqrt", "intdiv", "strlen", "substr", "strpos", "strrpos", "stripos", "strripos", "substr_count", "mb_strlen", "mb_substr", "mb_strpos", "mb_chr", "mb_ord", "grapheme_strlen", "grapheme_substr", "mb_strtolower", "mb_strtoupper", "normalizer_normalize", "sprintf", "printf", "date", "filter_var", "nl2br", "json_validate", "array_key_first", "array_key_last", "ctype_digit", "ctype_alpha", "ctype_alnum", "ctype_space", "ctype_upper", "ctype_lower", "ctype_xdigit", "ksort", "krsort", "asort", "arsort", "range", "array_count_values", "array_flip", "array_combine", "mb_str_split", "fmod", "log", "log10", "exp", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pi", "pow", "is_nan", "is_finite", "is_infinite", "usort", "array_reduce", "array_map", "array_filter", "array_pop", "array_shift", "array_slice", "array_merge", "array_reverse", "array_search", "array_unique", "is_numeric", "str_pad", "mb_str_pad", "ucwords", "strrev", "str_replace", "ltrim", "rtrim", "ucfirst", "lcfirst", "htmlspecialchars", "base64_encode", "base64_decode", "rawurldecode", "urldecode", "number_format", "round", "floor", "ceil", "abs", "max", "min", "in_array", "array_keys", "array_values", "array_sum", "str_contains",
             "str_starts_with", "str_ends_with", "str_repeat", "strtolower", "strtoupper", "trim", "intval",
             "strval", "json_encode", "isset", "array_key_exists", "unset", "serve", "http_status",
             "wrapping_add", "wrapping_sub", "wrapping_mul", "explode", "implode", "sort", "rsort",
@@ -1446,6 +1513,7 @@ declare void @pn_print_str(ptr)
 declare ptr @pn_str_new(i64)
 declare void @pn_str_free(ptr)
 declare ptr @pn_str_dup(ptr)
+declare ptr @pn_str_dup_opt(ptr)
 declare ptr @pn_str_add_str(ptr, ptr)
 declare ptr @pn_str_add_int(ptr, i64)
 declare ptr @pn_str_add_float(ptr, double)
@@ -1456,6 +1524,10 @@ declare i64 @pn_str_cmp(ptr, ptr)
 declare i64 @pn_str_to_int(ptr)
 declare ptr @pn_substr(ptr, i64, i64, i64)
 declare i64 @pn_strpos(ptr, ptr)
+declare i64 @pn_strrpos(ptr, ptr)
+declare i64 @pn_stripos(ptr, ptr)
+declare i64 @pn_strripos(ptr, ptr)
+declare i64 @pn_substr_count(ptr, ptr)
 declare i64 @pn_str_contains(ptr, ptr)
 declare i64 @pn_str_starts(ptr, ptr)
 declare i64 @pn_str_ends(ptr, ptr)
@@ -2296,6 +2368,41 @@ class FuncGen:
                 self.inits.append(f"  store {llty(ptype)} %arg.{pname[1:]}, ptr {self.slot(pname)}")
             self.flow.assigned.add(pname)
 
+    def own_string_params(self, nodes):
+        """A string / ?string parameter the body assigns to ($q = trim($q), as PHP code does) gets its own copy at
+        entry and is an ordinary local from then on. The caller's string is never touched, so this changes no
+        ownership rule; a function that never assigns to it pays nothing. Lists, maps and objects stay read-only."""
+        names = {n for t, n, ref in self.params if not ref and strip_opt(t) == "string" and n in self.borrowed}
+        if not names:
+            return
+        written = set()
+
+        def walk(x):
+            if isinstance(x, (list, tuple)):
+                for y in x:
+                    walk(y)
+                return
+            if not isinstance(x, Node):
+                return
+            if x.kind == "assign" and x.target.kind == "var" and x.target.name in names:
+                written.add(x.target.name)
+            if x.kind == "ref" and getattr(x.e, "kind", None) == "var" and x.e.name in names:
+                written.add(x.e.name)
+            if x.kind == "closure":
+                return                          # a closure's body is its own function
+            for k, v in x.__dict__.items():
+                if k not in ("kind", "line"):
+                    walk(v)
+        walk(nodes)
+        for n in written:
+            t = self.vars[n]
+            self.borrowed.discard(n)
+            store = f"  store {llty(t)} %arg.{n[1:]}, ptr {self.slot(n)}"
+            i = self.inits.index(store)
+            r = f"%own.{n[1:]}"
+            self.inits[i:i + 1] = [f"  {r} = call ptr {'@pn_str_dup_opt' if is_opt(t) else '@pn_str_dup'}"
+                                   f"(ptr %arg.{n[1:]})", f"  store ptr {r}, ptr {self.slot(n)}"]
+
     @property
     def shown(self):
         """How messages name this function."""
@@ -2344,6 +2451,7 @@ class FuncGen:
         """Number every node in evaluation order (children before their parent) and note where each variable
         is read. A borrowed variable ($u = $users[0]) blocks changes to what it borrows from only while it is
         used again later (ownership-v2.md R2); these numbers say what "later" is."""
+        self.own_string_params(nodes)
         count = [0]
         self.uses = {}
         self.writes = {}        # variable -> [(order, line)] of the places that replace it (loop check, C4)
@@ -5473,10 +5581,10 @@ class FuncGen:
         if name == "mb_ord":
             self.argc(e, 1)
             return self.call("i64", "@pn_mb_ord", f"ptr {self.str_arg(e, 0)}"), "int", False
-        if name == "strpos":
+        if name in ("strpos", "strrpos", "stripos", "strripos", "substr_count"):
             self.argc(e, 2)
             h, n = self.str_arg(e, 0), self.str_arg(e, 1)
-            return self.call("i64", "@pn_strpos", f"ptr {h}", f"ptr {n}"), "int", False
+            return self.call("i64", f"@pn_{name}", f"ptr {h}", f"ptr {n}"), "int", False
         if name in ("str_contains", "str_starts_with", "str_ends_with"):
             self.argc(e, 2)
             h, n = self.str_arg(e, 0), self.str_arg(e, 1)
@@ -5868,6 +5976,7 @@ class FuncGen:
     # --- statements
     def stmt(self, s):
         k = s.kind
+        _AT["line"] = s.line
         if k == "block":
             for x in s.body:
                 self.stmt(x)
@@ -7025,6 +7134,8 @@ def parse_file(path, src=None):
     except CompileError as err:
         err.file = err.file or path
         raise
+    except Exception as err:            # RecursionError included: a bug in the parser, shown at a place
+        raise internal_error(err, path) from None
 
 
 def split_type_args(inner):
@@ -7431,6 +7542,8 @@ def compile_file(path, src=None):
         except CompileError as err:
             err.file = err.file or ci.file
             raise
+        except Exception as err:
+            raise internal_error(err, ci.file) from None
 
     def gen_init(ci):                       # init.Class: stores the property defaults into a new object
         try:
@@ -7484,6 +7597,8 @@ def compile_file(path, src=None):
         except CompileError as err:
             err.file = err.file or file
             raise
+        except Exception as err:
+            raise internal_error(err, file) from None
     return "\n".join(mod.header() + out) + "\n" + TBAA
 
 
@@ -7503,11 +7618,13 @@ def module_id(file, main_path, import_path):
 def import_root(from_file, main_path):
     """Local import paths start at the project folder (the main file's folder), whichever file imports them,
     so `import posts;` means the same file everywhere. Inside a package they start at the package's root."""
-    cache = os.path.abspath(cache_root())
     f = os.path.abspath(from_file)
-    if f.startswith(cache + os.sep):
-        parts = os.path.relpath(f, cache).split(os.sep)
-        return os.path.join(cache, *parts[:3])          # host/owner/repo@commit
+    lock = find_lock(os.path.dirname(os.path.abspath(main_path)))
+    roots = [os.path.abspath(cache_root())] + ([os.path.join(os.path.dirname(lock), "vendor")] if lock else [])
+    for root in roots:
+        if f.startswith(root + os.sep):
+            parts = os.path.relpath(f, root).split(os.sep)
+            return os.path.join(root, *parts[:3])       # host/owner/repo@commit
     return os.path.dirname(os.path.abspath(main_path))
 
 
@@ -7618,15 +7735,17 @@ def package_file(path, main_path, line, from_file):
     entry = read_lock(lock).get(repo)
     if not entry:
         raise CompileError(f"import {path}: {repo} is not in pin.lock. Run:  pin get {repo}@<version>", line, from_file)
-    d = os.path.join(cache_root(), f"{repo}@{entry['commit']}")
+    vendored = os.path.join(os.path.dirname(lock), "vendor", f"{repo}@{entry['commit']}")   # pin vendor
+    d = vendored if os.path.isdir(vendored) else os.path.join(cache_root(), f"{repo}@{entry['commit']}")
     if not os.path.isdir(d):
         commit, d = fetch_package(repo, entry["commit"])
     got = package_hash(d)
     if got != entry["hash"]:
         raise CompileError(f"{repo}: the code does not match pin.lock ({entry['hash']}, found {got}). The "
                            f"package changed after it was locked, so it is not built. To get the locked code "
-                           f"back, delete {d} (it is downloaded again). Run  pin get {repo}@<version>  only "
-                           f"after reading what changed", line, from_file)
+                           f"back, " + ("run  pin vendor  again (vendor/ is a copy of the locked code)" if
+                                        d == vendored else f"delete {d} (it is downloaded again)") +
+                           f". Run  pin get {repo}@<version>  only after reading what changed", line, from_file)
     f = os.path.join(d, rest + ".pn")
     if not os.path.isfile(f):
         raise CompileError(f"import {path}: {repo} has no {rest}.pn", line, from_file)
@@ -7652,6 +7771,40 @@ def pin_get(spec):
     return 0
 
 
+def pin_vendor():
+    """pin vendor: copy every package in ./pin.lock into vendor/<repo>@<commit>/ next to it. Builds use that copy
+    first (no download: containers, CI and private repositories without credentials), and still check it against
+    the sha256 in pin.lock, so an edited copy does not build. Older copies of the same package are removed."""
+    import shutil
+    lock = find_lock(os.getcwd())
+    if not lock:
+        print("error: no pin.lock here or above (pin get adds packages to it)", file=sys.stderr)
+        return 1
+    vendor = os.path.join(os.path.dirname(lock), "vendor")
+    for repo, e in sorted(read_lock(lock).items()):
+        src = os.path.join(cache_root(), f"{repo}@{e['commit']}")
+        try:
+            if not os.path.isdir(src):
+                _, src = fetch_package(repo, e["commit"])
+        except CompileError as err:
+            print(f"error: {err.msg}", file=sys.stderr)
+            return 1
+        if package_hash(src) != e["hash"]:
+            print(f"error: {repo}: the downloaded code does not match pin.lock; not vendored", file=sys.stderr)
+            return 1
+        host_owner = os.path.join(vendor, *repo.split("/")[:2])
+        name = repo.split("/")[2]
+        if os.path.isdir(host_owner):
+            for old in os.listdir(host_owner):
+                if old.startswith(name + "@") and old != f"{name}@{e['commit']}":
+                    shutil.rmtree(os.path.join(host_owner, old))
+        dest = os.path.join(vendor, f"{repo}@{e['commit']}")
+        if not os.path.isdir(dest):
+            shutil.copytree(src, dest, ignore=shutil.ignore_patterns(".git"))
+        print(f"{repo} {e['commit'][:12]} -> {os.path.relpath(dest)}")
+    return 0
+
+
 VERSION = "0.11.0"
 
 USAGE = """pin — compile and run Pin programs (.pn)
@@ -7661,6 +7814,7 @@ USAGE = """pin — compile and run Pin programs (.pn)
   pin build FILE.pn [-o OUT] compile to a native binary (default: FILE without .pn)
   pin check FILE.pn          type- and ownership-check only, no binary
   pin get HOST/OWNER/REPO[@VERSION]  add a package to ./pin.lock (then: import host/owner/repo/module;)
+  pin vendor                 copy the locked packages into ./vendor (builds use it first: no download needed)
   pin version                (also -v, --version)
 
   --json                     errors as JSON lines on stdout: {"file","line","severity","message"}
@@ -7979,7 +8133,14 @@ def link(ir, out):
                                 "-fdata-sections", ll, os.path.join(HERE, "runtime.c"), "-lm", *db, strip, "-o", out],
                                capture_output=True, text=True)
     if r.returncode:
-        if db and ("sqlite3.h" in r.stderr or "lsqlite3" in r.stderr):
+        if "opaque-pointers" in r.stderr or "opaque pointers" in r.stderr:
+            v = subprocess.run(["clang", "--version"], capture_output=True, text=True).stdout.splitlines()
+            print(f"error: Pin needs clang 15 or newer (this one is {v[0] if v else 'unknown'}: it cannot read "
+                  "the ptr type Pin's LLVM code uses). Linux: install a newer clang package (apt-cache search '^clang-[0-9]' "
+                  "lists them, or apt.llvm.org) and put it first in PATH as clang; macOS: update Xcode's command "
+                  "line tools",
+                  file=sys.stderr)
+        elif db and ("sqlite3.h" in r.stderr or "lsqlite3" in r.stderr):
             print("error: this program uses the database, which needs SQLite's development files. "
                   "Ubuntu/Debian: sudo apt install libsqlite3-dev · Fedora: sudo dnf install sqlite-devel "
                   "(macOS has them already)", file=sys.stderr)
@@ -7988,7 +8149,7 @@ def link(ir, out):
         sys.exit(2)
 
 
-SUBCOMMANDS = ("run", "build", "check", "get", "version", "-v", "--version", "help", "-h", "--help")
+SUBCOMMANDS = ("run", "build", "check", "get", "vendor", "version", "-v", "--version", "help", "-h", "--help")
 
 
 @deep
@@ -8013,6 +8174,8 @@ def cli(argv, default_run=False):
         if cmd in ("version", "-v", "--version"):
             print(f"pin {VERSION}")
             return 0
+        if cmd == "vendor":
+            return pin_vendor()
         if not rest:
             print(USAGE, file=sys.stderr)
             return 2

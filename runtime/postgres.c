@@ -507,7 +507,22 @@ __attribute__((noreturn)) static void pg_not_a(const char *fn, Rows *r, int i, c
     db_panic(fn, msg);
 }
 
-// Strict: the whole text must be the number (an int column read with db_float is fine; "12abc" is not).
+// A numeric whose decimals are all zeros ("600.0000000000000000", what SUM(x) * 3 / 2 or AVG give for a whole
+// value): the length of its integer part, so it reads as that integer; -1 when it has a real fraction or is not
+// plain digits. PostgreSQL keeps the scale of numeric arithmetic even when the value is whole.
+static int pg_whole_numeric(const char *v) {
+    const char *s = v;
+    if (*s == '-') s++;
+    if (!isdigit((unsigned char)*s)) return -1;
+    while (isdigit((unsigned char)*s)) s++;
+    int len = (int)(s - v);
+    if (*s != '.') return *s ? -1 : len;
+    for (s++; *s == '0'; s++) {}
+    return *s ? -1 : len;
+}
+
+// Strict: the whole text must be the number (an int column read with db_float is fine; "12abc" is not). A
+// numeric with only zero decimals is that integer; one with a real fraction is refused (round it in the SQL).
 static int64_t pg_int(Rows *r, Str *col) {
     int i = pg_col(r, col, "db_int()");
     if (pq.getisnull(r->pg, r->row, i)) return 0;
@@ -516,7 +531,11 @@ static int64_t pg_int(Rows *r, Str *col) {
     char *end;
     errno = 0;
     long long x = strtoll(v, &end, 10);
-    if (end == v || *end || errno) pg_not_a("db_int()", r, i, "an integer that fits in int");
+    if (end != v && *end == '.' && pq.ftype(r->pg, i) == OID_NUMERIC && pg_whole_numeric(v) == (int)(end - v))
+        end += strlen(end);                         // 600.0000 -> 600
+    if (end == v || *end || errno)
+        pg_not_a("db_int()", r, i, pq.ftype(r->pg, i) == OID_NUMERIC && strchr(v, '.')
+                 ? "a whole number (ROUND(...) or CAST(... AS bigint) it in the SQL)" : "an integer that fits in int");
     return x;
 }
 
@@ -563,7 +582,11 @@ static Str *pg_json(Db *d, Str *sql, List *params, int64_t kind) {
             int64_t len = pq.getlength(res, row, i);
             switch (pq.ftype(res, i)) {
             case OID_BOOL: out = v[0] == 't' ? str_add_bytes(out, "true", 4) : str_add_bytes(out, "false", 5); break;
-            case OID_INT2: case OID_INT4: case OID_INT8: case OID_OID: case OID_FLOAT4: case OID_FLOAT8: case OID_NUMERIC:
+            case OID_NUMERIC: {                             // 600.0000 -> 600: whole values fit an int field
+                int w = pg_whole_numeric(v);
+                if (w >= 0) { out = str_add_bytes(out, v, w); break; }
+            }   /* fall through */
+            case OID_INT2: case OID_INT4: case OID_INT8: case OID_OID: case OID_FLOAT4: case OID_FLOAT8:
                 out = json_number_text(v) ? str_add_bytes(out, v, len) : json_text(out, v, len);
                 break;
             case OID_JSON: case OID_JSONB: out = add_text(out, v, len); break;

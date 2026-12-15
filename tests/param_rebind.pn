@@ -1,0 +1,26 @@
+// A string parameter may be assigned to, as in PHP: the function works on its own copy, the caller's is unchanged
+function search(string $q, ?string $sort = null): string {
+    $q = strtolower(trim($q));
+    $q .= "*";
+    $sort = $sort ?? "name";
+    return $q . " by " . $sort;
+}
+function shout(string $s): string { $s = strtoupper($s); return $s . "!"; }
+function untouched(string $s): string { return $s; }
+function bump(int $n, float $f, bool $b): string { $n += 1; $f *= 2.0; $b = !$b; return strval($n) . " " . strval($f) . " " . ($b ? "t" : "f"); }
+$mine = "  Tea ";
+echo search($mine), "|", $mine, "|\n";
+echo search("x", "date"), "\n";
+echo shout("hi"), " ", shout($mine), " ", untouched($mine), "\n";
+echo bump(1, 1.5, true), "\n";
+for ($i = 0; $i < 3; $i++) { echo shout("n" . strval($i)), " "; }
+echo "\n";
+class Box {
+    public function __construct(public string $label) {}
+    public function relabel(string $to): string { $to = trim($to); $this->label = $to; return $to; }
+}
+$b = new Box("a");
+echo $b->relabel("  b  "), " ", $b->label, "\n";
+function tidy(string $s): string { $s = trim($s); return $s; }
+$kept = tidy("  ok  ");
+echo "[", $kept, "]\n";

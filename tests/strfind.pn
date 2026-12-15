@@ -1,0 +1,8 @@
+// strrpos / stripos / strripos / substr_count, as PHP 8 (but -1 instead of false)
+echo strrpos("a/b/c", "/"), " ", strrpos("abc", "z"), " ", strrpos("abc", ""), " ", strrpos("ab", "abc"), "\n";
+echo stripos("Hello World", "WORLD"), " ", stripos("abc", "Z"), " ", stripos("abc", ""), "\n";
+echo strripos("a.TXT.txt", ".TXT"), " ", strripos("ÄÄ", "ää"), "\n";
+echo substr_count("a,b,,c", ","), " ", substr_count("aaa", "aa"), " ", substr_count("", "x"), " ", substr_count("หมาแมวหมา", "หมา"), "\n";
+$path = "docs/2026/report.final.pdf";
+$dot = strrpos($path, ".");
+echo $dot >= 0 ? substr($path, $dot + 1) : "", "\n";

@@ -1,0 +1,8 @@
+Hello Pin, you have 3 "new" messages.
+  (indented two more)	and a tab
+no $interpolation, no \t escapes, 'quotes' fine
+SELECT d.id, d.doc_no, p.name AS project
+FROM documents d
+LEFT JOIN projects p ON p.id = d.project_id
+0
+[{"id":1,"name":"a"}]
