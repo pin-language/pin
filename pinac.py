@@ -7615,9 +7615,14 @@ def module_id(file, main_path, import_path):
     return rel[:-3] if rel.endswith(".pn") else rel
 
 
+IMPORT_ROOT = None      # pin ... --root DIR: local imports start there instead of at the main file's folder
+
+
 def import_root(from_file, main_path):
-    """Local import paths start at the project folder (the main file's folder), whichever file imports them,
-    so `import posts;` means the same file everywhere. Inside a package they start at the package's root."""
+    """Local import paths start at the project folder (the main file's folder, or --root), whichever file
+    imports them, so `import posts;` means the same file everywhere. Inside a package they start at the
+    package's root. --root lets a generated main file live in a subfolder (Tack's build/src/main.pn) while
+    `import app/Models/User;` still means the project's app/."""
     f = os.path.abspath(from_file)
     lock = find_lock(os.path.dirname(os.path.abspath(main_path)))
     roots = [os.path.abspath(cache_root())] + ([os.path.join(os.path.dirname(lock), "vendor")] if lock else [])
@@ -7625,7 +7630,7 @@ def import_root(from_file, main_path):
         if f.startswith(root + os.sep):
             parts = os.path.relpath(f, root).split(os.sep)
             return os.path.join(root, *parts[:3])       # host/owner/repo@commit
-    return os.path.dirname(os.path.abspath(main_path))
+    return IMPORT_ROOT or os.path.dirname(os.path.abspath(main_path))
 
 
 def resolve_import(imp, from_file, main_path):
@@ -7638,7 +7643,7 @@ def resolve_import(imp, from_file, main_path):
     f = os.path.join(root, imp.path + ".pn")
     if not os.path.isfile(f):
         raise CompileError(f"import {imp.path}: there is no file {imp.path}.pn in the project folder "
-                           f"{os.path.relpath(root) or '.'} (import paths start at the folder of the main file)",
+                           f"{os.path.relpath(root) or '.'} (import paths start at the folder of the main file, or at --root)",
                            imp.line, from_file)
     return os.path.abspath(f)
 
@@ -7815,6 +7820,7 @@ USAGE = """pin — compile and run Pin programs (.pn)
   pin check FILE.pn          type- and ownership-check only, no binary
   pin get HOST/OWNER/REPO[@VERSION]  add a package to ./pin.lock (then: import host/owner/repo/module;)
   pin vendor                 copy the locked packages into ./vendor (builds use it first: no download needed)
+  --root DIR                 (with run / build / check) local imports start at DIR, not at FILE's folder
   pin version                (also -v, --version)
 
   --json                     errors as JSON lines on stdout: {"file","line","severity","message"}
@@ -8157,10 +8163,17 @@ def cli(argv, default_run=False):
     """default_run: the `pin` command runs `pin FILE.pn` like `python file.py`; plain `pinac.py FILE.pn`
     keeps its old meaning (compile only), which the tests rely on."""
     import argparse
-    global JSON_ERRORS
+    global JSON_ERRORS, IMPORT_ROOT
     if "--json" in argv:
         JSON_ERRORS = True
         argv = [a for a in argv if a != "--json"]
+    if "--root" in argv:
+        i = argv.index("--root")
+        if i + 1 >= len(argv) or not os.path.isdir(argv[i + 1]):
+            print("error: --root needs a folder: pin build --root PROJECT build/src/main.pn", file=sys.stderr)
+            return 2
+        IMPORT_ROOT = os.path.abspath(argv[i + 1])
+        argv = argv[:i] + argv[i + 2:]
     if not argv:
         print(USAGE)
         return 0

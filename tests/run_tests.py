@@ -197,6 +197,16 @@ r = subprocess.run(PIN + ["check", "--json", "main.pn"], cwd=os.path.join(ROOT, 
                    capture_output=True, text=True)
 (ok if '"file": "broken.pn", "line": 4' in r.stdout else lambda n: fail(n, r.stdout))("--json names the imported file")
 
+root_app = os.path.join(ROOT, "tests", "modules", "root_app")
+r = subprocess.run(PIN + ["run", "--root", ".", "gen/main.pn"], cwd=root_app, capture_output=True, text=True)
+(ok if r.returncode == 0 and r.stdout == "hello root\n" else lambda n: fail(n, r.stdout + r.stderr))(
+    "--root: a main file in a subfolder imports from the project folder (Tack's build/src/main.pn)")
+r = subprocess.run(PIN + ["check", "gen/main.pn"], cwd=root_app, capture_output=True, text=True)
+(ok if r.returncode == 1 and "there is no file lib/greet.pn" in r.stderr else lambda n: fail(n, r.stderr))(
+    "without --root, imports still start at the main file's folder")
+for f in glob.glob(os.path.join(root_app, "**", "*.ll"), recursive=True):
+    os.remove(f)
+
 print("packages (pin get + pin.lock with a local git repository standing in for github.com)")
 import shutil  # noqa: E402
 pk = os.path.join(BUILD, "pkgtest")

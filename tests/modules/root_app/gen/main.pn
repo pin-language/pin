@@ -1,0 +1,4 @@
+// a generated main file in a subfolder: with --root .., lib/greet is the project's lib/greet.pn
+import lib/greet;
+import gen/helper;
+echo greet::hello(helper::name()), "\n";
