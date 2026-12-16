@@ -276,6 +276,7 @@ r = subprocess.run(PIN + ["--lock", "app.lock", "get", "example.com/acme/strutil
 r2 = subprocess.run(PIN + ["--lock", "app.lock", "main.pn"], cwd=proj4, capture_output=True, text=True, env=genv)
 r3 = subprocess.run(PIN + ["main.pn"], cwd=proj4, capture_output=True, text=True, env=genv)
 (ok if r.returncode == 0 and os.path.isfile(os.path.join(proj4, "app.lock"))
+ and open(os.path.join(proj4, "app.lock")).readline().startswith("# app.lock — ")
  and not os.path.exists(os.path.join(proj4, "pin.lock")) and r2.stdout == "[hi pin]\n"
  and r3.returncode == 1 and "not in pin.lock" in r3.stderr
  else lambda n: fail(n, r.stderr + r2.stdout + r2.stderr + r3.stderr))(

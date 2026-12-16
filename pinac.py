@@ -7683,8 +7683,10 @@ def read_lock(path):
 
 
 def write_lock(path, entries):
-    lines = ["# pin.lock — written by `pin get`; commit it. Each package is pinned to a commit and a sha256 of",
-             "# its .pn files, checked on every build.", ""]
+    name = os.path.basename(path)            # pin.lock, or a framework's lock (--lock): tack.lock
+    by = "`pin get`" if name == "pin.lock" else "`pin get --lock`, `tack install` or `tack require`"
+    lines = [f"# {name} — written by {by}; commit it. Each package is pinned to a commit and a sha256",
+             "# of its .pn files, checked on every build.", ""]
     for repo in sorted(entries):
         e = entries[repo]
         lines.append(f"{repo} {e['version']} {e['commit']} {e['hash']}")
