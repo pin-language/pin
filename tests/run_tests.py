@@ -260,55 +260,26 @@ pin("get", "example.com/acme/strutil@v1.0.0")
 r = pin("vendor")
 (ok if len(glob.glob(os.path.join(proj, "vendor", "example.com", "acme", "strutil@*"))) == 1
  else lambda n: fail(n, r.stdout + r.stderr))("pin vendor after pin get keeps only the locked version")
-import json as _json
-man = _json.load(open(os.path.join(proj, "pin.json")))
-(ok if man.get("require") == {"example.com/acme/strutil": "v1.0.0"} else lambda n: fail(n, repr(man)))(
-    "pin get writes the package into pin.json's require (composer require)")
-proj2 = os.path.join(pk, "proj2")                     # a fresh clone: pin.json and main.pn, no pin.lock
-os.makedirs(proj2)
-shutil.copy(os.path.join(proj, "main.pn"), proj2)
-_json.dump({"name": "acme/demo", "require": {"pin": ">=0.1.0", "example.com/acme/strutil": "v1.1.0"},
-            "scripts": {"hello": "echo hello-from-script"}}, open(os.path.join(proj2, "pin.json"), "w"))
-def pin2(*a):
-    return subprocess.run(PIN + list(a), cwd=proj2, capture_output=True, text=True, env=genv)
-r = pin2("install")
-r2 = pin2("main.pn")
-(ok if r.returncode == 0 and os.path.isfile(os.path.join(proj2, "pin.lock")) and r2.stdout == "<hi pin>\n"
- else lambda n: fail(n, r.stdout + r.stderr + r2.stdout + r2.stderr))("pin install: pin.json -> pin.lock -> builds")
-m2 = _json.load(open(os.path.join(proj2, "pin.json")))
-m2["require"]["example.com/acme/strutil"] = "v1.0.0"
-_json.dump(m2, open(os.path.join(proj2, "pin.json"), "w"))
-pin2("install")
-(ok if pin2("main.pn").stdout == "[hi pin]\n" else lambda n: fail(n, "still v1.1.0"))(
-    "pin install after a version change in pin.json locks the new one")
-m2["require"]["example.com/acme/strutil"] = "HEAD"
-_json.dump(m2, open(os.path.join(proj2, "pin.json"), "w"))
-pin2("install")
-open(os.path.join(repo, "inner", "helper.pn"), "w").write('export function wrap(string $s): string { return "{" . $s . "}"; }\n')
-git("add", "-A"); git("commit", "-q", "-m", "v3")
-before = pin2("main.pn").stdout
-r = pin2("update")
-after = pin2("main.pn").stdout
-(ok if before == "<hi pin>\n" and r.returncode == 0 and after == "{hi pin}\n"
- else lambda n: fail(n, before + after + r.stdout + r.stderr))("pin update moves a branch's lock to its new commit")
-m2["require"]["pin"] = ">=99.0.0"
-_json.dump(m2, open(os.path.join(proj2, "pin.json"), "w"))
-r = pin2("check", "main.pn")
-(ok if r.returncode == 1 and "this project needs Pin 99.0.0 or newer" in r.stderr else lambda n: fail(n, r.stderr))(
-    "pin.json require.pin: an older Pin refuses to build, and says which it needs")
 proj3 = os.path.join(pk, "proj3")                     # pin get with no version: the default branch, by name
 os.makedirs(proj3)
 r = subprocess.run(PIN + ["get", "example.com/acme/strutil"], cwd=proj3, capture_output=True, text=True, env=genv)
 want_branch = subprocess.run(["git", "-C", repo, "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True,
                              text=True).stdout.strip()
-m3 = _json.load(open(os.path.join(proj3, "pin.json")))
-(ok if r.returncode == 0 and m3["require"]["example.com/acme/strutil"] == want_branch != "HEAD"
+(ok if r.returncode == 0 and want_branch != "HEAD"
  and f"example.com/acme/strutil {want_branch} " in open(os.path.join(proj3, "pin.lock")).read()
- else lambda n: fail(n, repr(m3) + r.stdout + r.stderr))(
-    "pin get without a version records the default branch by name (main), in pin.json and pin.lock")
-r = pin2("script", "hello")
-(ok if r.returncode == 0 and "hello-from-script" in r.stdout else lambda n: fail(n, r.stdout + r.stderr))(
-    "pin script NAME runs pin.json's script")
+ else lambda n: fail(n, r.stdout + r.stderr))("pin get without a version records the default branch by name (main)")
+proj4 = os.path.join(pk, "proj4")                     # --lock: a framework's lock file instead of pin.lock
+os.makedirs(proj4)
+shutil.copy(os.path.join(proj, "main.pn"), proj4)
+r = subprocess.run(PIN + ["--lock", "app.lock", "get", "example.com/acme/strutil@v1.0.0"], cwd=proj4,
+                   capture_output=True, text=True, env=genv)
+r2 = subprocess.run(PIN + ["--lock", "app.lock", "main.pn"], cwd=proj4, capture_output=True, text=True, env=genv)
+r3 = subprocess.run(PIN + ["main.pn"], cwd=proj4, capture_output=True, text=True, env=genv)
+(ok if r.returncode == 0 and os.path.isfile(os.path.join(proj4, "app.lock"))
+ and not os.path.exists(os.path.join(proj4, "pin.lock")) and r2.stdout == "[hi pin]\n"
+ and r3.returncode == 1 and "not in pin.lock" in r3.stderr
+ else lambda n: fail(n, r.stderr + r2.stdout + r2.stderr + r3.stderr))(
+    "--lock FILE: pin get and the build use that lock file (Tack's tack.lock), not pin.lock")
 
 print("examples (examples/*.pn: must compile; programs without serve() must run and exit 0)")
 for src in sorted(glob.glob(os.path.join(ROOT, "examples", "*.pn"))):

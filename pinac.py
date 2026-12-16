@@ -7414,7 +7414,6 @@ def decoder_types(t, seen=None):
 def compile_file(path, src=None):
     """Compile the program whose main file is `path`, with every module it imports, into one LLVM module."""
     main_path = os.path.abspath(path)
-    check_pin_version(main_path)            # pin.json "require": {"pin": ">=0.12.0"}
     mods = {}               # absolute file -> (module id, funcs, main, imports {alias: (id, file)}, classes)
     order = []
     CLASSES.clear()
@@ -7617,6 +7616,7 @@ def module_id(file, main_path, import_path):
 
 
 IMPORT_ROOT = None      # pin ... --root DIR: local imports start there instead of at the main file's folder
+LOCK_FILE = None        # pin ... --lock FILE: the lock file to use instead of looking for pin.lock (Tack: tack.lock)
 
 
 def import_root(from_file, main_path):
@@ -7659,6 +7659,8 @@ def cache_root():
 
 
 def find_lock(start_dir):
+    if LOCK_FILE:
+        return LOCK_FILE
     d = os.path.abspath(start_dir)
     while True:
         f = os.path.join(d, "pin.lock")
@@ -7725,7 +7727,7 @@ def fetch_package(repo, ref):
             if r.returncode:
                 raise CompileError(f"{repo} has no version {ref}: {r.stderr.strip()}", 0)
         commit = subprocess.run(["git", "-C", tmp, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-        if not ref:                 # the repository's default branch, so pin.json and pin.lock say "main", not "HEAD"
+        if not ref:                 # the repository's default branch, so the lock says "main", not "HEAD"
             branch = subprocess.run(["git", "-C", tmp, "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True,
                                     text=True).stdout.strip()
             DEFAULT_BRANCH[repo] = branch if branch and branch != "HEAD" else "HEAD"
@@ -7765,70 +7767,6 @@ def package_file(path, main_path, line, from_file):
     return os.path.abspath(f)
 
 
-# pin.json: the project's manifest next to pin.lock, as composer.json next to composer.lock —
-#   {"name": "pinato/accounting", "description": "...",
-#    "require": {"pin": ">=0.12.0", "github.com/pin-language/tack": "main"},
-#    "scripts": {"dev": "tack serve", "test": "tack test"}}
-# A package's version is a git tag, branch or commit (no ranges: there is no registry). pin.lock keeps the commit
-# each resolved to; pin install follows pin.lock, pin update moves it.
-
-def find_manifest(start_dir):
-    d = os.path.abspath(start_dir)
-    while True:
-        f = os.path.join(d, "pin.json")
-        if os.path.isfile(f):
-            return f
-        parent = os.path.dirname(d)
-        if parent == d:
-            return None
-        d = parent
-
-
-def read_manifest(path):
-    import json
-    try:
-        m = json.load(open(path, encoding="utf-8"))
-    except ValueError as e:
-        raise CompileError(f"pin.json is not valid JSON ({e})", 0, path)
-    if not isinstance(m, dict) or not set(m) <= {"name", "description", "require", "scripts"}:
-        raise CompileError('pin.json knows only {"name": "...", "description": "...", "require": {...}, '
-                           '"scripts": {...}}', 0, path)
-    for key in ("require", "scripts"):
-        if not isinstance(m.get(key, {}), dict) or not all(isinstance(v, str) for v in m.get(key, {}).values()):
-            raise CompileError(f'pin.json: "{key}" maps names to text', 0, path)
-    for repo in m.get("require", {}):
-        if repo != "pin" and (len(repo.split("/")) != 3 or "." not in repo.split("/")[0]):
-            raise CompileError(f'pin.json: "{repo}" in "require" is not host/owner/repo (or "pin")', 0, path)
-    return m
-
-
-def write_manifest(path, m):
-    import json
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(json.dumps(m, indent=2, ensure_ascii=False) + "\n")
-
-
-def version_tuple(v):
-    """0.13.0 -> (0, 13, 0); a development version (0.13.0-dev, on next) counts as the release it leads to."""
-    return tuple(int(x) for x in v.split("-")[0].split("."))
-
-
-def check_pin_version(main_path):
-    """require.pin in pin.json (">=0.12.0"): the oldest Pin that builds the project."""
-    m_path = find_manifest(IMPORT_ROOT or os.path.dirname(os.path.abspath(main_path)))
-    if not m_path:
-        return
-    want = read_manifest(m_path).get("require", {}).get("pin")
-    if want is None:
-        return
-    if not re.fullmatch(r">=\d+\.\d+\.\d+", want):
-        raise CompileError(f'pin.json: "pin": "{want}" — write the oldest Pin that builds this project, e.g. ">=0.12.0"',
-                           0, m_path)
-    if version_tuple(VERSION) < version_tuple(want[2:]):
-        raise CompileError(f"this project needs Pin {want[2:]} or newer (pin.json); this is Pin {VERSION}. Update "
-                           f"Pin (git pull in its folder, or the install script again)", 0, m_path)
-
-
 def lock_package(lock, repo, ref):
     commit, d = fetch_package(repo, ref)
     ref = ref or DEFAULT_BRANCH.get(repo, "")
@@ -7838,75 +7776,8 @@ def lock_package(lock, repo, ref):
     print(f"{repo} {ref or 'HEAD'} -> {commit[:12]} ({entries[repo]['hash'][:19]}…) in {os.path.relpath(lock)}")
 
 
-def pin_install(update=None):
-    """pin install: every package in pin.json as pin.lock has it (download what is missing, check the hashes); a
-    package pin.lock does not have yet, or whose version changed in pin.json, is resolved and locked. Packages no
-    longer in pin.json leave pin.lock. pin update [repo ...]: resolve again (a branch moves on) and lock."""
-    m_path = find_manifest(os.getcwd())
-    if not m_path:
-        print("error: no pin.json here or above (pin get github.com/owner/repo@version makes one)", file=sys.stderr)
-        return 1
-    try:
-        m = read_manifest(m_path)
-        want = {r: v for r, v in m.get("require", {}).items() if r != "pin"}
-        if update:
-            unknown = [r for r in update if r not in want]
-            if unknown:
-                print(f"error: {unknown[0]} is not in pin.json's require", file=sys.stderr)
-                return 1
-        lock = os.path.join(os.path.dirname(m_path), "pin.lock")
-        entries = read_lock(lock)
-        for repo in [r for r in entries if r not in want]:
-            del entries[repo]
-            print(f"{repo} removed from pin.lock (not in pin.json)")
-        write_lock(lock, entries)
-        for repo, ref in sorted(want.items()):
-            e = read_lock(lock).get(repo)
-            again = update is not None and (not update or repo in update)
-            if e is None or e["version"] != (ref or "HEAD") or again:
-                lock_package(lock, repo, ref)
-                continue
-            d = os.path.join(cache_root(), f"{repo}@{e['commit']}")
-            if not os.path.isdir(d):
-                _, d = fetch_package(repo, e["commit"])
-            if package_hash(d) != e["hash"]:
-                print(f"error: {repo}: the code does not match pin.lock; delete {d} and run pin install again",
-                      file=sys.stderr)
-                return 1
-            print(f"{repo} {e['version']} -> {e['commit'][:12]} (locked)")
-    except CompileError as err:
-        print(f"error: {err.msg}", file=sys.stderr)
-        return 1
-    return 0
-
-
-def pin_script(args):
-    """pin script NAME [ARGS...]: run pin.json's scripts[NAME] in the project folder (composer run-script)."""
-    m_path = find_manifest(os.getcwd())
-    if not m_path:
-        print("error: no pin.json here or above", file=sys.stderr)
-        return 1
-    try:
-        scripts = read_manifest(m_path).get("scripts", {})
-    except CompileError as err:
-        print(f"error: {err.msg}", file=sys.stderr)
-        return 1
-    if not args:
-        for name, cmd in scripts.items():
-            print(f"  {name:12s} {cmd}")
-        return 0
-    if args[0] not in scripts:
-        have = ", ".join(scripts) or "none"
-        print(f"error: pin.json has no script {args[0]} (it has: {have})", file=sys.stderr)
-        return 1
-    import shlex
-    cmd = scripts[args[0]] + "".join(" " + shlex.quote(a) for a in args[1:])
-    return subprocess.run(cmd, shell=True, cwd=os.path.dirname(m_path)).returncode
-
-
 def pin_get(spec):
-    """pin get host/owner/repo[@version]: download, pin the commit and hash in ./pin.lock, and add the package to
-    pin.json's require (made if there is none), as composer require."""
+    """pin get host/owner/repo[@version]: download, pin the commit and hash in ./pin.lock (or --lock FILE)."""
     repo, _, ref = spec.partition("@")
     if len(repo.split("/")) != 3 or "." not in repo.split("/")[0]:
         print("usage: pin get github.com/owner/repo[@version]", file=sys.stderr)
@@ -7914,10 +7785,6 @@ def pin_get(spec):
     lock = find_lock(os.getcwd()) or os.path.join(os.getcwd(), "pin.lock")
     try:
         lock_package(lock, repo, ref)
-        m_path = os.path.join(os.path.dirname(lock), "pin.json")
-        m = read_manifest(m_path) if os.path.isfile(m_path) else {"require": {}}
-        m.setdefault("require", {})[repo] = read_lock(lock)[repo]["version"]
-        write_manifest(m_path, m)
     except CompileError as e:
         print(f"error: {e.msg}", file=sys.stderr)
         return 1
@@ -7967,11 +7834,9 @@ USAGE = """pin — compile and run Pin programs (.pn)
   pin build FILE.pn [-o OUT] compile to a native binary (default: FILE without .pn)
   pin check FILE.pn          type- and ownership-check only, no binary
   pin get HOST/OWNER/REPO[@VERSION]  add a package to ./pin.lock (then: import host/owner/repo/module;)
-  pin install                the packages in pin.json, as pin.lock has them (composer install)
-  pin update [REPO ...]      resolve pin.json's versions again and lock them (composer update)
-  pin script [NAME]          run (or list) pin.json's scripts (composer run-script)
   pin vendor                 copy the locked packages into ./vendor (builds use it first: no download needed)
   --root DIR                 (with run / build / check) local imports start at DIR, not at FILE's folder
+  --lock FILE                the lock file to use instead of ./pin.lock (a framework's, e.g. Tack's tack.lock)
   pin version                (also -v, --version)
 
   --json                     errors as JSON lines on stdout: {"file","line","severity","message"}
@@ -8306,7 +8171,7 @@ def link(ir, out):
         sys.exit(2)
 
 
-SUBCOMMANDS = ("run", "build", "check", "get", "vendor", "install", "update", "script", "version", "-v", "--version", "help", "-h", "--help")
+SUBCOMMANDS = ("run", "build", "check", "get", "vendor", "version", "-v", "--version", "help", "-h", "--help")
 
 
 @deep
@@ -8314,7 +8179,7 @@ def cli(argv, default_run=False):
     """default_run: the `pin` command runs `pin FILE.pn` like `python file.py`; plain `pinac.py FILE.pn`
     keeps its old meaning (compile only), which the tests rely on."""
     import argparse
-    global JSON_ERRORS, IMPORT_ROOT
+    global JSON_ERRORS, IMPORT_ROOT, LOCK_FILE
     if "--json" in argv:
         JSON_ERRORS = True
         argv = [a for a in argv if a != "--json"]
@@ -8324,6 +8189,13 @@ def cli(argv, default_run=False):
             print("error: --root needs a folder: pin build --root PROJECT build/src/main.pn", file=sys.stderr)
             return 2
         IMPORT_ROOT = os.path.abspath(argv[i + 1])
+        argv = argv[:i] + argv[i + 2:]
+    if "--lock" in argv:
+        i = argv.index("--lock")
+        if i + 1 >= len(argv):
+            print("error: --lock needs a file: pin build --lock tack.lock main.pn", file=sys.stderr)
+            return 2
+        LOCK_FILE = os.path.abspath(argv[i + 1])
         argv = argv[:i] + argv[i + 2:]
     if not argv:
         print(USAGE)
@@ -8340,12 +8212,6 @@ def cli(argv, default_run=False):
             return 0
         if cmd == "vendor":
             return pin_vendor()
-        if cmd == "install":
-            return pin_install()
-        if cmd == "update":
-            return pin_install(update=rest)
-        if cmd == "script":
-            return pin_script(rest)
         if not rest:
             print(USAGE, file=sys.stderr)
             return 2
