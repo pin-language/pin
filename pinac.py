@@ -7802,7 +7802,8 @@ def write_manifest(path, m):
 
 
 def version_tuple(v):
-    return tuple(int(x) for x in v.split("."))
+    """0.13.0 -> (0, 13, 0); a development version (0.13.0-dev, on next) counts as the release it leads to."""
+    return tuple(int(x) for x in v.split("-")[0].split("."))
 
 
 def check_pin_version(main_path):
@@ -7949,7 +7950,7 @@ def pin_vendor():
     return 0
 
 
-VERSION = "0.12.0"
+VERSION = "0.13.0-dev"     # next: what 0.13.0 will be; a release drops -dev
 
 USAGE = """pin — compile and run Pin programs (.pn)
 
