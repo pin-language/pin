@@ -7615,9 +7615,15 @@ def module_id(file, main_path, import_path):
     return rel[:-3] if rel.endswith(".pn") else rel
 
 
+IMPORT_ROOT = None      # pin ... --root DIR: local imports start there instead of at the main file's folder
+LOCK_FILE = None        # pin ... --lock FILE: the lock file to use instead of looking for pin.lock (Tack: tack.lock)
+
+
 def import_root(from_file, main_path):
-    """Local import paths start at the project folder (the main file's folder), whichever file imports them,
-    so `import posts;` means the same file everywhere. Inside a package they start at the package's root."""
+    """Local import paths start at the project folder (the main file's folder, or --root), whichever file
+    imports them, so `import posts;` means the same file everywhere. Inside a package they start at the
+    package's root. --root lets a generated main file live in a subfolder (Tack's build/src/main.pn) while
+    `import app/Models/User;` still means the project's app/."""
     f = os.path.abspath(from_file)
     lock = find_lock(os.path.dirname(os.path.abspath(main_path)))
     roots = [os.path.abspath(cache_root())] + ([os.path.join(os.path.dirname(lock), "vendor")] if lock else [])
@@ -7625,7 +7631,7 @@ def import_root(from_file, main_path):
         if f.startswith(root + os.sep):
             parts = os.path.relpath(f, root).split(os.sep)
             return os.path.join(root, *parts[:3])       # host/owner/repo@commit
-    return os.path.dirname(os.path.abspath(main_path))
+    return IMPORT_ROOT or os.path.dirname(os.path.abspath(main_path))
 
 
 def resolve_import(imp, from_file, main_path):
@@ -7638,7 +7644,7 @@ def resolve_import(imp, from_file, main_path):
     f = os.path.join(root, imp.path + ".pn")
     if not os.path.isfile(f):
         raise CompileError(f"import {imp.path}: there is no file {imp.path}.pn in the project folder "
-                           f"{os.path.relpath(root) or '.'} (import paths start at the folder of the main file)",
+                           f"{os.path.relpath(root) or '.'} (import paths start at the folder of the main file, or at --root)",
                            imp.line, from_file)
     return os.path.abspath(f)
 
@@ -7653,6 +7659,8 @@ def cache_root():
 
 
 def find_lock(start_dir):
+    if LOCK_FILE:
+        return LOCK_FILE
     d = os.path.abspath(start_dir)
     while True:
         f = os.path.join(d, "pin.lock")
@@ -7702,6 +7710,9 @@ def git_url(repo):
     return f"{base.rstrip('/')}/{repo}" if base else f"https://{repo}.git"
 
 
+DEFAULT_BRANCH = {}     # repo -> the branch a pin get without a version resolved (main)
+
+
 def fetch_package(repo, ref):
     """Clone repo at ref into the cache; return (commit, directory)."""
     import shutil
@@ -7716,6 +7727,10 @@ def fetch_package(repo, ref):
             if r.returncode:
                 raise CompileError(f"{repo} has no version {ref}: {r.stderr.strip()}", 0)
         commit = subprocess.run(["git", "-C", tmp, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        if not ref:                 # the repository's default branch, so the lock says "main", not "HEAD"
+            branch = subprocess.run(["git", "-C", tmp, "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True,
+                                    text=True).stdout.strip()
+            DEFAULT_BRANCH[repo] = branch if branch and branch != "HEAD" else "HEAD"
         dest = os.path.join(cache_root(), f"{repo}@{commit}")
         if not os.path.isdir(dest):
             os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -7752,22 +7767,27 @@ def package_file(path, main_path, line, from_file):
     return os.path.abspath(f)
 
 
-def pin_get(spec):
-    """pin get host/owner/repo[@version]: download, pin the commit and hash in ./pin.lock."""
-    repo, _, ref = spec.partition("@")
-    if len(repo.split("/")) != 3 or "." not in repo.split("/")[0]:
-        print("usage: pin get github.com/owner/repo[@version]", file=sys.stderr)
-        return 2
-    try:
-        commit, d = fetch_package(repo, ref)
-    except CompileError as e:
-        print(f"error: {e.msg}", file=sys.stderr)
-        return 1
-    lock = find_lock(os.getcwd()) or os.path.join(os.getcwd(), "pin.lock")
+def lock_package(lock, repo, ref):
+    commit, d = fetch_package(repo, ref)
+    ref = ref or DEFAULT_BRANCH.get(repo, "")
     entries = read_lock(lock)
     entries[repo] = {"version": ref or "HEAD", "commit": commit, "hash": package_hash(d)}
     write_lock(lock, entries)
     print(f"{repo} {ref or 'HEAD'} -> {commit[:12]} ({entries[repo]['hash'][:19]}…) in {os.path.relpath(lock)}")
+
+
+def pin_get(spec):
+    """pin get host/owner/repo[@version]: download, pin the commit and hash in ./pin.lock (or --lock FILE)."""
+    repo, _, ref = spec.partition("@")
+    if len(repo.split("/")) != 3 or "." not in repo.split("/")[0]:
+        print("usage: pin get github.com/owner/repo[@version]", file=sys.stderr)
+        return 2
+    lock = find_lock(os.getcwd()) or os.path.join(os.getcwd(), "pin.lock")
+    try:
+        lock_package(lock, repo, ref)
+    except CompileError as e:
+        print(f"error: {e.msg}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -7805,7 +7825,7 @@ def pin_vendor():
     return 0
 
 
-VERSION = "0.12.0"
+VERSION = "0.13.0-dev"     # next: what 0.13.0 will be; a release drops -dev
 
 USAGE = """pin — compile and run Pin programs (.pn)
 
@@ -7815,6 +7835,8 @@ USAGE = """pin — compile and run Pin programs (.pn)
   pin check FILE.pn          type- and ownership-check only, no binary
   pin get HOST/OWNER/REPO[@VERSION]  add a package to ./pin.lock (then: import host/owner/repo/module;)
   pin vendor                 copy the locked packages into ./vendor (builds use it first: no download needed)
+  --root DIR                 (with run / build / check) local imports start at DIR, not at FILE's folder
+  --lock FILE                the lock file to use instead of ./pin.lock (a framework's, e.g. Tack's tack.lock)
   pin version                (also -v, --version)
 
   --json                     errors as JSON lines on stdout: {"file","line","severity","message"}
@@ -8157,10 +8179,24 @@ def cli(argv, default_run=False):
     """default_run: the `pin` command runs `pin FILE.pn` like `python file.py`; plain `pinac.py FILE.pn`
     keeps its old meaning (compile only), which the tests rely on."""
     import argparse
-    global JSON_ERRORS
+    global JSON_ERRORS, IMPORT_ROOT, LOCK_FILE
     if "--json" in argv:
         JSON_ERRORS = True
         argv = [a for a in argv if a != "--json"]
+    if "--root" in argv:
+        i = argv.index("--root")
+        if i + 1 >= len(argv) or not os.path.isdir(argv[i + 1]):
+            print("error: --root needs a folder: pin build --root PROJECT build/src/main.pn", file=sys.stderr)
+            return 2
+        IMPORT_ROOT = os.path.abspath(argv[i + 1])
+        argv = argv[:i] + argv[i + 2:]
+    if "--lock" in argv:
+        i = argv.index("--lock")
+        if i + 1 >= len(argv):
+            print("error: --lock needs a file: pin build --lock tack.lock main.pn", file=sys.stderr)
+            return 2
+        LOCK_FILE = os.path.abspath(argv[i + 1])
+        argv = argv[:i] + argv[i + 2:]
     if not argv:
         print(USAGE)
         return 0

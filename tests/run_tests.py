@@ -197,6 +197,16 @@ r = subprocess.run(PIN + ["check", "--json", "main.pn"], cwd=os.path.join(ROOT, 
                    capture_output=True, text=True)
 (ok if '"file": "broken.pn", "line": 4' in r.stdout else lambda n: fail(n, r.stdout))("--json names the imported file")
 
+root_app = os.path.join(ROOT, "tests", "modules", "root_app")
+r = subprocess.run(PIN + ["run", "--root", ".", "gen/main.pn"], cwd=root_app, capture_output=True, text=True)
+(ok if r.returncode == 0 and r.stdout == "hello root\n" else lambda n: fail(n, r.stdout + r.stderr))(
+    "--root: a main file in a subfolder imports from the project folder (Tack's build/src/main.pn)")
+r = subprocess.run(PIN + ["check", "gen/main.pn"], cwd=root_app, capture_output=True, text=True)
+(ok if r.returncode == 1 and "there is no file lib/greet.pn" in r.stderr else lambda n: fail(n, r.stderr))(
+    "without --root, imports still start at the main file's folder")
+for f in glob.glob(os.path.join(root_app, "**", "*.ll"), recursive=True):
+    os.remove(f)
+
 print("packages (pin get + pin.lock with a local git repository standing in for github.com)")
 import shutil  # noqa: E402
 pk = os.path.join(BUILD, "pkgtest")
@@ -250,6 +260,26 @@ pin("get", "example.com/acme/strutil@v1.0.0")
 r = pin("vendor")
 (ok if len(glob.glob(os.path.join(proj, "vendor", "example.com", "acme", "strutil@*"))) == 1
  else lambda n: fail(n, r.stdout + r.stderr))("pin vendor after pin get keeps only the locked version")
+proj3 = os.path.join(pk, "proj3")                     # pin get with no version: the default branch, by name
+os.makedirs(proj3)
+r = subprocess.run(PIN + ["get", "example.com/acme/strutil"], cwd=proj3, capture_output=True, text=True, env=genv)
+want_branch = subprocess.run(["git", "-C", repo, "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True,
+                             text=True).stdout.strip()
+(ok if r.returncode == 0 and want_branch != "HEAD"
+ and f"example.com/acme/strutil {want_branch} " in open(os.path.join(proj3, "pin.lock")).read()
+ else lambda n: fail(n, r.stdout + r.stderr))("pin get without a version records the default branch by name (main)")
+proj4 = os.path.join(pk, "proj4")                     # --lock: a framework's lock file instead of pin.lock
+os.makedirs(proj4)
+shutil.copy(os.path.join(proj, "main.pn"), proj4)
+r = subprocess.run(PIN + ["--lock", "app.lock", "get", "example.com/acme/strutil@v1.0.0"], cwd=proj4,
+                   capture_output=True, text=True, env=genv)
+r2 = subprocess.run(PIN + ["--lock", "app.lock", "main.pn"], cwd=proj4, capture_output=True, text=True, env=genv)
+r3 = subprocess.run(PIN + ["main.pn"], cwd=proj4, capture_output=True, text=True, env=genv)
+(ok if r.returncode == 0 and os.path.isfile(os.path.join(proj4, "app.lock"))
+ and not os.path.exists(os.path.join(proj4, "pin.lock")) and r2.stdout == "[hi pin]\n"
+ and r3.returncode == 1 and "not in pin.lock" in r3.stderr
+ else lambda n: fail(n, r.stderr + r2.stdout + r2.stderr + r3.stderr))(
+    "--lock FILE: pin get and the build use that lock file (Tack's tack.lock), not pin.lock")
 
 print("examples (examples/*.pn: must compile; programs without serve() must run and exit 0)")
 for src in sorted(glob.glob(os.path.join(ROOT, "examples", "*.pn"))):
