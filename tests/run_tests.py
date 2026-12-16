@@ -296,6 +296,16 @@ _json.dump(m2, open(os.path.join(proj2, "pin.json"), "w"))
 r = pin2("check", "main.pn")
 (ok if r.returncode == 1 and "this project needs Pin 99.0.0 or newer" in r.stderr else lambda n: fail(n, r.stderr))(
     "pin.json require.pin: an older Pin refuses to build, and says which it needs")
+proj3 = os.path.join(pk, "proj3")                     # pin get with no version: the default branch, by name
+os.makedirs(proj3)
+r = subprocess.run(PIN + ["get", "example.com/acme/strutil"], cwd=proj3, capture_output=True, text=True, env=genv)
+want_branch = subprocess.run(["git", "-C", repo, "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True,
+                             text=True).stdout.strip()
+m3 = _json.load(open(os.path.join(proj3, "pin.json")))
+(ok if r.returncode == 0 and m3["require"]["example.com/acme/strutil"] == want_branch != "HEAD"
+ and f"example.com/acme/strutil {want_branch} " in open(os.path.join(proj3, "pin.lock")).read()
+ else lambda n: fail(n, repr(m3) + r.stdout + r.stderr))(
+    "pin get without a version records the default branch by name (main), in pin.json and pin.lock")
 r = pin2("script", "hello")
 (ok if r.returncode == 0 and "hello-from-script" in r.stdout else lambda n: fail(n, r.stdout + r.stderr))(
     "pin script NAME runs pin.json's script")

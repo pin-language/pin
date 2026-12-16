@@ -7708,6 +7708,9 @@ def git_url(repo):
     return f"{base.rstrip('/')}/{repo}" if base else f"https://{repo}.git"
 
 
+DEFAULT_BRANCH = {}     # repo -> the branch a pin get without a version resolved (main)
+
+
 def fetch_package(repo, ref):
     """Clone repo at ref into the cache; return (commit, directory)."""
     import shutil
@@ -7722,6 +7725,10 @@ def fetch_package(repo, ref):
             if r.returncode:
                 raise CompileError(f"{repo} has no version {ref}: {r.stderr.strip()}", 0)
         commit = subprocess.run(["git", "-C", tmp, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        if not ref:                 # the repository's default branch, so pin.json and pin.lock say "main", not "HEAD"
+            branch = subprocess.run(["git", "-C", tmp, "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True,
+                                    text=True).stdout.strip()
+            DEFAULT_BRANCH[repo] = branch if branch and branch != "HEAD" else "HEAD"
         dest = os.path.join(cache_root(), f"{repo}@{commit}")
         if not os.path.isdir(dest):
             os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -7824,6 +7831,7 @@ def check_pin_version(main_path):
 
 def lock_package(lock, repo, ref):
     commit, d = fetch_package(repo, ref)
+    ref = ref or DEFAULT_BRANCH.get(repo, "")
     entries = read_lock(lock)
     entries[repo] = {"version": ref or "HEAD", "commit": commit, "hash": package_hash(d)}
     write_lock(lock, entries)
@@ -7908,7 +7916,7 @@ def pin_get(spec):
         lock_package(lock, repo, ref)
         m_path = os.path.join(os.path.dirname(lock), "pin.json")
         m = read_manifest(m_path) if os.path.isfile(m_path) else {"require": {}}
-        m.setdefault("require", {})[repo] = ref or "HEAD"
+        m.setdefault("require", {})[repo] = read_lock(lock)[repo]["version"]
         write_manifest(m_path, m)
     except CompileError as e:
         print(f"error: {e.msg}", file=sys.stderr)
